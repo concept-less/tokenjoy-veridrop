@@ -17,11 +17,12 @@ import re
 
 from ....core.model_names import normalize_model_id
 from ....core.models import DetectorResult
+from ..client import AnthropicAPIError
 from .base import ActiveDetector
 
 
-MAX_TOKENS_CRITICAL = 60
-MAX_TOKENS_COVERAGE = 400
+MAX_TOKENS_CRITICAL = 256
+MAX_TOKENS_COVERAGE = 1024
 
 
 def _load_questions() -> list[dict]:
@@ -66,6 +67,28 @@ class KnowledgeDetector(ActiveDetector):
                 )
                 continue
             answer = _join_text(resp.get("content"))
+            if not answer.strip() and resp.get("stop_reason") == "max_tokens":
+                try:
+                    _req2, resp2, _h2, _lat2 = await client.messages_create(
+                        model=model,
+                        max_tokens=MAX_TOKENS_CRITICAL,
+                        temperature=0,
+                        thinking={"type": "disabled"},
+                        messages=[{"role": "user", "content": q["prompt"]}],
+                    )
+                    resp = resp2
+                    answer = _join_text(resp.get("content"))
+                except AnthropicAPIError as e2:
+                    if e2.status != 400:
+                        per_question.append(
+                            {"id": q["id"], "passed": False, "error": str(e2), "answer": ""}
+                        )
+                        continue
+                except Exception as e2:  # noqa: BLE001
+                    per_question.append(
+                        {"id": q["id"], "passed": False, "error": str(e2), "answer": ""}
+                    )
+                    continue
             ok = _grade(answer, q, model)
             per_question.append(
                 {"id": q["id"], "passed": ok, "answer": answer[:200]}
@@ -82,6 +105,20 @@ class KnowledgeDetector(ActiveDetector):
                     messages=[{"role": "user", "content": prompt}],
                 )
                 answer_text = _join_text(resp.get("content"))
+                if not answer_text.strip() and resp.get("stop_reason") == "max_tokens":
+                    try:
+                        _req2, resp2, _h2, _lat2 = await client.messages_create(
+                            model=model,
+                            max_tokens=MAX_TOKENS_COVERAGE,
+                            temperature=0,
+                            thinking={"type": "disabled"},
+                            messages=[{"role": "user", "content": prompt}],
+                        )
+                        resp = resp2
+                        answer_text = _join_text(resp.get("content"))
+                    except AnthropicAPIError as e2:
+                        if e2.status != 400:
+                            raise
             except Exception as e:  # noqa: BLE001
                 # Whole batch fails; mark each as failed with shared error
                 for q in coverage:

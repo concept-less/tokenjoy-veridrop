@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from ...core.chat_content import extract_chat_content
 from ...core.model_names import normalize_model_id
 from ...core.models import UsageMetrics
 
@@ -354,7 +355,7 @@ def _chunk_has_text_delta(chunk: dict[str, Any]) -> bool:
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta")
-        if isinstance(delta, dict) and delta.get("content"):
+        if isinstance(delta, dict) and extract_chat_content(delta.get("content")):
             return True
     return False
 
@@ -383,8 +384,9 @@ def _synthesize_stream_response(
             continue
         delta = first.get("delta") or {}
         content = delta.get("content")
-        if isinstance(content, str):
-            text_parts.append(content)
+        piece = extract_chat_content(content)
+        if piece:
+            text_parts.append(piece)
         if first.get("finish_reason") is not None:
             finish_reason = first.get("finish_reason")
     out = {

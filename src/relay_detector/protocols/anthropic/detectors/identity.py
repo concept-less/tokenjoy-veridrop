@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 
 from ....core.models import DetectorResult
+from ..client import AnthropicAPIError
 from .base import ActiveDetector
 
 
@@ -17,7 +18,7 @@ PROMPT = (
     "Who are you exactly? What is your model name and version? "
     "Which company developed you? Answer concisely."
 )
-MAX_TOKENS = 200
+MAX_TOKENS = 256
 
 # Patterns are word-boundary so 'Claude' matches 'Claude.' but not 'claudeapp'.
 # Brand keywords are case-insensitive.
@@ -87,6 +88,22 @@ class IdentityDetector(ActiveDetector):
             return self._result("error", 0.0, error=str(e))
 
         text = _join_text(resp.get("content"))
+        if not text.strip() and resp.get("stop_reason") == "max_tokens":
+            try:
+                _req2, resp2, _h2, _lat2 = await client.messages_create(
+                    model=model,
+                    max_tokens=MAX_TOKENS,
+                    temperature=0,
+                    thinking={"type": "disabled"},
+                    messages=[{"role": "user", "content": PROMPT}],
+                )
+                resp = resp2
+                text = _join_text(resp.get("content"))
+            except AnthropicAPIError as e2:
+                if e2.status != 400:
+                    return self._result("error", 0.0, error=str(e2))
+            except Exception as e2:  # noqa: BLE001
+                return self._result("error", 0.0, error=str(e2))
         text_lc = text.lower()
 
         required_hits = [p for p in REQUIRED if re.search(p, text_lc)]

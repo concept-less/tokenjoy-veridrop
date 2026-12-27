@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import statistics
 
+from ..client import AnthropicAPIError
 from ..config import models_match
 from ....core.models import DetectorResult, Mode
 from .base import ActiveDetector
@@ -22,7 +23,7 @@ PROBE_PROMPT = (
     "Reply in 30 words explaining what HTTP status 418 means. "
     "Do not include any preamble."
 )
-MAX_TOKENS = 100
+MAX_TOKENS = 256
 RUNS_FULL = 3
 RUNS_QUICK = 1
 
@@ -45,6 +46,19 @@ class ConsistencyDetector(ActiveDetector):
                     temperature=0,
                     messages=[{"role": "user", "content": PROBE_PROMPT}],
                 )
+                if not _join_text(resp.get("content")).strip() and resp.get("stop_reason") == "max_tokens":
+                    try:
+                        _req2, resp2, _h2, _lat2 = await client.messages_create(
+                            model=model,
+                            max_tokens=MAX_TOKENS,
+                            temperature=0,
+                            thinking={"type": "disabled"},
+                            messages=[{"role": "user", "content": PROBE_PROMPT}],
+                        )
+                        resp = resp2
+                    except AnthropicAPIError as e2:
+                        if e2.status != 400:
+                            raise
                 responses.append(resp)
         except Exception as e:  # noqa: BLE001
             return self._result("error", 0.0, error=str(e))
@@ -96,3 +110,15 @@ class ConsistencyDetector(ActiveDetector):
 
 def _safe_int(v) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _join_text(content) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "text":
+            t = b.get("text")
+            if isinstance(t, str):
+                parts.append(t)
+    return "".join(parts)

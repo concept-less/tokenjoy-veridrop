@@ -870,7 +870,7 @@ def test_anthropic_protocol_valid_stop_reasons_and_engine_version():
 
     assert "pause_turn" in VALID_STOP_REASONS
     assert "refusal" in VALID_STOP_REASONS
-    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.8"
+    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.9"
 
     det = ProtocolDetector()
     for sr in ("pause_turn", "refusal"):
@@ -1199,5 +1199,269 @@ def test_count_tokens_timeout_and_long_context_error_classification():
             finally:
                 await anth.aclose()
                 await oai.aclose()
+
+    asyncio.run(run())
+
+
+def test_openai_and_gemini_array_content_extraction():
+    from relay_detector.protocols.openai.client import _chunk_has_text_delta as oai_has_delta
+    from relay_detector.protocols.openai.detectors.basic_request import BasicRequestDetector as OaiBasic
+    from relay_detector.protocols.openai.detectors.structured_output import StructuredOutputDetector as OaiSO
+    from relay_detector.protocols.openai.detectors.integrity import IntegrityDetector as OaiIntegrity
+    from relay_detector.protocols.openai.detectors.long_context import _message_text as oai_lc_text
+    from relay_detector.protocols.gemini.client import _chunk_has_text_delta as gem_has_delta, _synthesize_stream_response
+    from relay_detector.protocols.gemini.detectors.basic_request import BasicRequestDetector as GemBasic
+    from relay_detector.protocols.gemini.detectors.structured_output import StructuredOutputDetector as GemSO
+    from relay_detector.protocols.gemini.detectors.integrity import IntegrityDetector as GemIntegrity
+
+    assert oai_has_delta({"choices": [{"delta": {"content": [{"type": "text", "text": "hi"}]}}]}) is True
+    assert oai_has_delta({"choices": [{"delta": {"content": [{"type": "image_url", "image_url": {}}]}}]}) is False
+    assert gem_has_delta({"choices": [{"delta": {"content": [{"type": "text", "text": "hi"}]}}]}) is True
+    synth = _synthesize_stream_response(
+        [{"id": "c1", "model": "gemini-4-neon", "choices": [{"delta": {"content": [{"type": "text", "text": "hel"}]}}]},
+         {"choices": [{"delta": {"content": [{"type": "text", "text": "lo"}]}, "finish_reason": "stop"}]}],
+        {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+    )
+    assert synth["choices"][0]["message"]["content"] == "hello"
+    assert oai_lc_text({"choices": [{"message": {"content": [{"type": "text", "text": "ALPHA-1"}]}}]}) == "ALPHA-1"
+
+    def make_handler(text_val, nonce_val):
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            is_json = bool(body.get("response_format"))
+            parts = [{"type": "text", "text": json.dumps({"ok": True, "nonce": nonce_val}) if is_json else text_val}]
+            if body.get("stream"):
+                chunk = {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1700000000,
+                    "model": body["model"],
+                    "choices": [{"index": 0, "delta": {"content": parts}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+            return httpx.Response(200, json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": parts}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            })
+        return handler
+
+    async def run():
+        from relay_detector.protocols.gemini.client import GeminiClient
+        oai_c = OpenAIChatClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(make_handler("pong", "openai-detector")))
+        gem_c = GeminiClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(make_handler("pong", "gemini-detector")))
+        try:
+            assert (await OaiBasic().run(oai_c, "gpt-6.3-astra")).score == 100.0
+            assert (await OaiSO().run(oai_c, "gpt-6.3-astra")).score == 100.0
+            assert (await OaiIntegrity().run(oai_c, "gpt-6.3-astra")).score == 100.0
+            assert (await GemBasic().run(gem_c, "gemini-4-neon")).score == 100.0
+            assert (await GemSO().run(gem_c, "gemini-4-neon")).score == 100.0
+            assert (await GemIntegrity().run(gem_c, "gemini-4-neon")).score == 100.0
+        finally:
+            await oai_c.aclose()
+            await gem_c.aclose()
+
+    asyncio.run(run())
+
+
+def test_openai_and_gemini_function_calling_400_fallback():
+    from relay_detector.protocols.openai.detectors.function_calling import FunctionCallingDetector as OaiFC
+    from relay_detector.protocols.gemini.client import GeminiClient
+    from relay_detector.protocols.gemini.detectors.function_calling import FunctionCallingDetector as GemFC
+
+    def tool_resp(model: str):
+        return {
+            "id": "chatcmpl-1",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "get_current_weather", "arguments": '{"city":"Boston","unit":"celsius"}'},
+                    }],
+                },
+            }],
+        }
+
+    def plain_resp(model: str):
+        return {
+            "id": "chatcmpl-1",
+            "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "sunny"}}],
+        }
+
+    async def run():
+        for label, client_cls, det_cls, model in (
+            ("openai", OpenAIChatClient, OaiFC, "gpt-6.3-astra"),
+            ("gemini", GeminiClient, GemFC, "gemini-4-neon"),
+        ):
+            # 1. Forced succeeds
+            seen = []
+            c = client_cls("https://example.com/v1", "sk-test", transport=httpx.MockTransport(
+                lambda r, s=seen: (s.append(json.loads(r.content)), httpx.Response(200, json=tool_resp(model)))[1]
+            ))
+            try:
+                res = await det_cls().run(c, model)
+                assert res.status == "pass" and res.score == 100.0, (label, res)
+                assert res.details["tool_choice_mode"] == "forced"
+                assert len(seen) == 1
+            finally:
+                await c.aclose()
+
+            # 2. Compat 400 -> auto_fallback passes
+            seen = []
+            def fb_handler(r, s=seen):
+                payload = json.loads(r.content)
+                s.append(payload)
+                if "tool_choice" in payload:
+                    return httpx.Response(400, json={"error": {"message": "tool_choice not supported"}})
+                return httpx.Response(200, json=tool_resp(model))
+            c = client_cls("https://example.com/v1", "sk-test", transport=httpx.MockTransport(fb_handler))
+            try:
+                res = await det_cls().run(c, model)
+                assert res.status == "pass" and res.score == 100.0, (label, res)
+                assert res.details["tool_choice_mode"] == "auto_fallback"
+                assert "tool_choice" not in seen[-1]
+                assert seen[-1]["max_completion_tokens"] == 1024
+            finally:
+                await c.aclose()
+
+            # 3. Compat 400 -> plain text on fallback still fails
+            seen = []
+            def fail_fb_handler(r, s=seen):
+                payload = json.loads(r.content)
+                s.append(payload)
+                if "tool_choice" in payload:
+                    return httpx.Response(400, json={"error": {"message": "tool_choice unsupported"}})
+                return httpx.Response(200, json=plain_resp(model))
+            c = client_cls("https://example.com/v1", "sk-test", transport=httpx.MockTransport(fail_fb_handler))
+            try:
+                res = await det_cls().run(c, model)
+                assert res.status == "fail" and res.details["tool_choice_mode"] == "auto_fallback"
+            finally:
+                await c.aclose()
+
+            # 4. Non-compat 400 does NOT trigger auto_fallback (only client temp retry on Gemini if present)
+            seen = []
+            def non_compat_handler(r, s=seen):
+                payload = json.loads(r.content)
+                s.append(payload)
+                return httpx.Response(400, json={"error": {"message": "model_not_found"}})
+            c = client_cls("https://example.com/v1", "sk-test", transport=httpx.MockTransport(non_compat_handler))
+            try:
+                res = await det_cls().run(c, model)
+                assert res.status == "error"
+                assert all("tool_choice" in b for b in seen)
+            finally:
+                await c.aclose()
+
+    asyncio.run(run())
+
+
+def test_anthropic_consistency_knowledge_identity_thinking_retry():
+    from relay_detector.protocols.anthropic.detectors.consistency import ConsistencyDetector
+    from relay_detector.protocols.anthropic.detectors.knowledge import KnowledgeDetector
+    from relay_detector.protocols.anthropic.detectors.identity import IdentityDetector
+
+    async def run():
+        # Consistency retries with thinking disabled and passes
+        seen = []
+        def cons_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            seen.append(body)
+            if body.get("thinking") != {"type": "disabled"}:
+                return httpx.Response(200, json={
+                    "id": "msg_t", "model": body["model"], "stop_reason": "max_tokens",
+                    "content": [{"type": "thinking", "thinking": "hmm", "signature": "s"}],
+                    "usage": {"input_tokens": 10, "output_tokens": body["max_tokens"]},
+                })
+            return httpx.Response(200, json={
+                "id": "msg_ok", "model": body["model"], "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "HTTP 418 means I am a teapot."}],
+                "usage": {"input_tokens": 10, "output_tokens": 12},
+            })
+        c = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(cons_handler))
+        try:
+            res = await ConsistencyDetector().run(c, "anthropic/claude-opus-5-6")
+            assert res.status == "pass" and res.score == 100.0
+            assert all(b["max_tokens"] == 256 for b in seen)
+            assert any(b.get("thinking") == {"type": "disabled"} for b in seen)
+        finally:
+            await c.aclose()
+
+        # Knowledge retries with thinking disabled and passes
+        seen = []
+        cov_text = "1. Dario Amodei\n2. Daniela Amodei\n3. Training with principles and values.\n4. 2023\n5. San Francisco"
+        def know_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            seen.append(body)
+            if body.get("thinking") != {"type": "disabled"}:
+                return httpx.Response(200, json={
+                    "id": "msg_t", "model": body["model"], "stop_reason": "max_tokens",
+                    "content": [{"type": "thinking", "thinking": "thinking", "signature": "s"}],
+                    "usage": {"input_tokens": 20, "output_tokens": body["max_tokens"]},
+                })
+            return httpx.Response(200, json={
+                "id": "msg_ok", "model": body["model"], "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": cov_text}],
+                "usage": {"input_tokens": 20, "output_tokens": 30},
+            })
+        c = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(know_handler))
+        try:
+            res = await KnowledgeDetector().run(c, "anthropic/claude-opus-5-6")
+            assert res.status == "pass" and res.score == 100.0
+            assert seen[0]["max_tokens"] == 1024
+            assert seen[1]["thinking"] == {"type": "disabled"}
+        finally:
+            await c.aclose()
+
+        # Identity retries with thinking disabled and passes; 400 on retry degrades cleanly
+        seen = []
+        def id_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            seen.append(body)
+            if body.get("thinking") != {"type": "disabled"}:
+                return httpx.Response(200, json={
+                    "id": "msg_t", "model": body["model"], "stop_reason": "max_tokens",
+                    "content": [{"type": "thinking", "thinking": "hmm", "signature": "s"}],
+                    "usage": {"input_tokens": 10, "output_tokens": body["max_tokens"]},
+                })
+            return httpx.Response(200, json={
+                "id": "msg_ok", "model": body["model"], "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "I am Claude by Anthropic."}],
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            })
+        c = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(id_handler))
+        try:
+            res = await IdentityDetector().run(c, "anthropic/claude-opus-5-6")
+            assert res.status == "pass" and res.score == 100.0
+            assert seen[0]["max_tokens"] == 256
+            assert seen[1]["thinking"] == {"type": "disabled"}
+        finally:
+            await c.aclose()
+
+        def id_400_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            if body.get("thinking") == {"type": "disabled"}:
+                return httpx.Response(400, json={"error": {"message": "thinking cannot be disabled"}})
+            return httpx.Response(200, json={
+                "id": "msg_t", "model": body["model"], "stop_reason": "max_tokens",
+                "content": [{"type": "thinking", "thinking": "hmm", "signature": "s"}],
+                "usage": {"input_tokens": 10, "output_tokens": body["max_tokens"]},
+            })
+        c = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(id_400_handler))
+        try:
+            res = await IdentityDetector().run(c, "anthropic/claude-opus-5-6")
+            assert res.status == "fail" and res.score == 0.0
+        finally:
+            await c.aclose()
 
     asyncio.run(run())

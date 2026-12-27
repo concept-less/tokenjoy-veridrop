@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ...core.chat_content import extract_chat_content
 from ...core.model_names import normalize_model_id
 from ...core.models import UsageMetrics
 
@@ -385,7 +386,7 @@ def _chunk_has_text_delta(chunk: dict[str, Any]) -> bool:
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta")
-        if isinstance(delta, dict) and delta.get("content"):
+        if isinstance(delta, dict) and extract_chat_content(delta.get("content")):
             return True
     return False
 

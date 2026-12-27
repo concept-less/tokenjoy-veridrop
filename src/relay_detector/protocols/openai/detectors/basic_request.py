@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ....core.chat_content import extract_chat_message_text
 from ....core.models import DetectorResult
 from .base import ActiveDetector
 
@@ -51,14 +52,7 @@ class BasicRequestDetector(ActiveDetector):
 
 
 def _message_text(resp: dict) -> str:
-    choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(msg, dict):
-        return ""
-    content = msg.get("content")
-    return content if isinstance(content, str) else ""
+    return extract_chat_message_text(resp)
 
 
 def _finish_reason(resp: dict):

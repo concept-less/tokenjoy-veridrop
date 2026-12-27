@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....core.chat_content import extract_chat_content, extract_chat_message_text
 from ....core.models import DetectorResult
 from .base import ActiveDetector
 
@@ -120,8 +121,9 @@ async def _collect_stream(client, *, model: str, body: dict[str, Any]) -> dict[s
                 if not isinstance(delta, dict):
                     continue
                 content = delta.get("content")
-                if isinstance(content, str):
-                    parts.append(content)
+                piece = extract_chat_content(content)
+                if piece:
+                    parts.append(piece)
     except Exception as e:  # noqa: BLE001
         return {
             "text": "",
@@ -140,12 +142,7 @@ async def _collect_stream(client, *, model: str, body: dict[str, Any]) -> dict[s
 
 
 def _message_text(resp: dict) -> str:
-    choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    content = msg.get("content") if isinstance(msg, dict) else ""
-    return content if isinstance(content, str) else ""
+    return extract_chat_message_text(resp)
 
 
 def _finish_reason(resp: dict):

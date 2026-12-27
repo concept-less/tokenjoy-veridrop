@@ -24,6 +24,7 @@ import time
 
 import httpx
 
+from ....core.chat_content import extract_chat_message_text
 from ....core.long_context import (
     STANDARD_TIERS,
     assemble_haystack,
@@ -414,11 +415,4 @@ def _aggregate(tier_results: list[dict]) -> tuple[float, str, str]:
 
 
 def _message_text(resp: dict) -> str:
-    choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(msg, dict):
-        return ""
-    content = msg.get("content")
-    return content if isinstance(content, str) else ""
+    return extract_chat_message_text(resp)

@@ -9,17 +9,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....core.chat_content import extract_chat_message_text
+
 
 def message_text(resp: dict[str, Any]) -> str:
     """Extract assistant message text from a non-stream Chat Completions response."""
-    choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(msg, dict):
-        return ""
-    content = msg.get("content")
-    return content if isinstance(content, str) else ""
+    return extract_chat_message_text(resp)
 
 
 def finish_reason(resp: dict[str, Any]) -> Any:

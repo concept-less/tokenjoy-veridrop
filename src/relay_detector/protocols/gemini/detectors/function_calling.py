@@ -5,11 +5,34 @@ from __future__ import annotations
 import json
 
 from ....core.models import DetectorResult
+from ..client import GeminiAPIError
 from .base import ActiveDetector
 from .utils import finish_reason, message_text, tool_calls
 
 
 TOOL_NAME = "get_current_weather"
+AUTO_FALLBACK_MAX_TOKENS = 1024
+AUTO_FALLBACK_PROMPT = (
+    "Use the get_current_weather tool for Boston, MA in celsius. "
+    "Call the tool directly without answering in plain text."
+)
+_NON_COMPAT_400_PATTERNS = (
+    "credit balance",
+    "usage limits",
+    "insufficient_quota",
+    "billing",
+    "model_not_found",
+    "model not found",
+    "model_not_available",
+    "model not available",
+    "no available channel",
+    "无可用渠道",
+)
+
+
+def _is_non_compat_400(exc: GeminiAPIError) -> bool:
+    body = (exc.body or "").lower()
+    return any(pattern in body for pattern in _NON_COMPAT_400_PATTERNS)
 TOOL_DEF = {
     "type": "function",
     "function": {
@@ -34,6 +57,7 @@ class FunctionCallingDetector(ActiveDetector):
     weight = 15.0
 
     async def run(self, client, model: str) -> DetectorResult:
+        tool_choice_mode = "forced"
         try:
             _req, resp, _h, _lat = await client.chat_completions_create(
                 model=model,
@@ -51,6 +75,20 @@ class FunctionCallingDetector(ActiveDetector):
                 tools=[TOOL_DEF],
                 tool_choice={"type": "function", "function": {"name": TOOL_NAME}},
             )
+        except GeminiAPIError as e:
+            if e.status != 400 or _is_non_compat_400(e):
+                return self._result("error", 0.0, error=str(e))
+            tool_choice_mode = "auto_fallback"
+            try:
+                _req, resp, _h, _lat = await client.chat_completions_create(
+                    model=model,
+                    max_completion_tokens=AUTO_FALLBACK_MAX_TOKENS,
+                    temperature=0,
+                    messages=[{"role": "user", "content": AUTO_FALLBACK_PROMPT}],
+                    tools=[TOOL_DEF],
+                )
+            except Exception as e2:  # noqa: BLE001
+                return self._result("error", 0.0, error=str(e2))
         except Exception as e:  # noqa: BLE001
             return self._result("error", 0.0, error=str(e))
 
@@ -67,6 +105,7 @@ class FunctionCallingDetector(ActiveDetector):
                     "sub_checks": sub,
                     "finish_reason": finish_reason(resp),
                     "message_text": message_text(resp)[:300],
+                    "tool_choice_mode": tool_choice_mode,
                     "evaluation_zh": (
                         "函数调用没有真正生效: 请求强制了 tool_choice,"
                         "但响应里没有 tool_calls 数组。中转站可能没透传 OpenAI tool 字段。"
@@ -119,6 +158,7 @@ class FunctionCallingDetector(ActiveDetector):
             {
                 "sub_checks": sub,
                 "finish_reason": finish_reason(resp),
+                "tool_choice_mode": tool_choice_mode,
                 "evaluation_zh": (
                     "函数调用正常: 返回的 tool_calls 字段、call_ ID、function name 和 arguments JSON 都符合 OpenAI 规范。"
                     if score >= 70.0
