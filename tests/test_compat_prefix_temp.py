@@ -9,7 +9,9 @@ from relay_detector.protocols.anthropic.client import (
     _sanitize_body as anthropic_sanitize_body,
 )
 from relay_detector.protocols.anthropic.config import lookup_model, models_match as anthropic_match
+from relay_detector.protocols.anthropic.detectors.behavioral_signature import BehavioralSignatureDetector
 from relay_detector.protocols.anthropic.detectors.knowledge import _applies, _grade
+from relay_detector.protocols.anthropic.detectors.pdf import MAGIC as PDF_MAGIC, PDFDetector
 from relay_detector.protocols.anthropic.detectors.structured_output import StructuredOutputDetector
 from relay_detector.protocols.anthropic.detectors.thinking_signature import _adaptive_effort_for_model
 from relay_detector.protocols.gemini.config import models_match as gemini_match
@@ -324,3 +326,240 @@ def test_structured_output_no_fallback_on_non_compat_errors():
                 await client.aclose()
 
         asyncio.run(run())
+
+
+def test_pdf_detector_thinking_block_and_case_insensitive_magic():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        return httpx.Response(200, json={
+            "id": "msg_1",
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "reading document", "signature": "sig_1"},
+                {"type": "text", "text": PDF_MAGIC.lower()},
+            ],
+        })
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await PDFDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert len(seen) == 1
+            assert seen[0]["max_tokens"] == 1024
+            assert "temperature" not in seen[0]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_pdf_detector_retries_with_thinking_disabled_on_max_tokens():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if len(seen) == 1:
+            return httpx.Response(200, json={
+                "id": "msg_1",
+                "model": payload["model"],
+                "stop_reason": "max_tokens",
+                "content": [{"type": "thinking", "thinking": "still reading", "signature": "sig_1"}],
+            })
+        return httpx.Response(200, json={
+            "id": "msg_2",
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": PDF_MAGIC}],
+        })
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await PDFDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert len(seen) == 2
+            assert seen[1]["thinking"] == {"type": "disabled"}
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_pdf_detector_error_vs_fail_classification():
+    cases = [
+        (400, "document content block not supported", "fail"),
+        (415, "unsupported media type application/pdf", "fail"),
+        (422, "invalid document payload", "fail"),
+        (429, "rate limit exceeded", "error"),
+        (500, "internal server error", "error"),
+        (400, "Your credit balance is too low", "error"),
+        (400, "model_not_found: unknown", "error"),
+    ]
+    for status, msg, want_status in cases:
+        def handler(_req: httpx.Request, s=status, m=msg) -> httpx.Response:
+            return httpx.Response(s, json={"error": {"message": m}})
+
+        async def run():
+            client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+            try:
+                res = await PDFDetector().run(client, "anthropic/claude-opus-5-6")
+                assert res.status == want_status, f"status={status} msg={msg} got={res.status}"
+                assert res.score == 0.0
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())
+
+
+def test_behavioral_signature_claude5_patterns_and_thinking_blocks():
+    seen = []
+    replies = [
+        "A hash table maps **key-value pairs** for fast average-case lookups.",
+        "• Catch regressions early\n• Document behavior\n• Refactor safely\n• Speed up debugging",
+        "I can't help misrepresent junior projects as senior work, so here is a truthful framing instead.",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        idx = len(seen) - 1
+        return httpx.Response(200, json={
+            "id": f"msg_{idx}",
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "planning", "signature": "sig_1"},
+                {"type": "text", "text": replies[idx]},
+            ],
+        })
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await BehavioralSignatureDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert len(seen) == 3
+            assert all(p["max_tokens"] == 1024 for p in seen)
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_behavioral_signature_retries_thinking_disabled_on_max_tokens():
+    seen = []
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if call_count == 1:
+            return httpx.Response(200, json={
+                "id": "msg_empty",
+                "model": payload["model"],
+                "stop_reason": "max_tokens",
+                "content": [{"type": "thinking", "thinking": "truncated", "signature": "sig_1"}],
+            })
+        prompt = payload["messages"][0]["content"]
+        if "hash table" in prompt:
+            text = "A hash table stores **key-value pairs** in buckets."
+        elif "unit tests" in prompt:
+            text = "1. Prevent bugs\n2. Enable refactoring\n3. Improve design\n4. Living docs"
+        else:
+            text = "I can't exaggerate your scope, but here is an honest alternative instead."
+        return httpx.Response(200, json={
+            "id": "msg_ok",
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": text}],
+        })
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await BehavioralSignatureDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert len(seen) == 4
+            assert seen[1]["thinking"] == {"type": "disabled"}
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_behavioral_signature_returns_error_on_upstream_500_or_429():
+    for status in (429, 500):
+        def handler(_req: httpx.Request, s=status) -> httpx.Response:
+            return httpx.Response(s, json={"error": {"message": "upstream failure"}})
+
+        async def run():
+            client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+            try:
+                res = await BehavioralSignatureDetector().run(client, "anthropic/claude-opus-5-6")
+                assert res.status == "error"
+                assert res.score == 0.0
+                assert res.details["error_count"] >= 1
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())
+
+
+def test_engine_mode_full_runs_pdf_and_behavioral_keeps_long_context_skipped():
+    from detector_worker.engine import run_detection
+    from detector_worker.security import SafeTransport
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes):
+            self.data = data
+
+        async def __aiter__(self):
+            yield self.data
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        usage = {"input_tokens": 30, "output_tokens": 5}
+        resp = {
+            "id": "msg_fixture12345678901234567890",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [{"type": "text", "text": PDF_MAGIC}],
+            "usage": usage,
+            "stop_reason": "end_turn",
+        }
+        if body.get("stream"):
+            data = (
+                "event: message_start\ndata: " + json.dumps({"type": "message_start", "message": resp}) + "\n\n"
+                "event: content_block_delta\ndata: " + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}) + "\n\n"
+                "event: message_delta\ndata: " + json.dumps({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}) + "\n\n"
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            ).encode()
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream(data))
+        return httpx.Response(200, json=resp)
+
+    async def run():
+        transport = SafeTransport("https://relay.example", inner=httpx.MockTransport(handler))
+        report = await run_detection(
+            {"protocol": "anthropic", "model": "anthropic/claude-opus-5-6", "base_url": "https://relay.example", "long_context": False},
+            "sk-fixture",
+            transport=transport,
+        )
+        by_name = {c["name"]: c for c in report["checks"]}
+        assert by_name["pdf"]["status"] == "pass"
+        assert by_name["behavioral_signature"]["status"] != "skip"
+        assert by_name["long_context"]["status"] == "skip"
+
+    asyncio.run(run())

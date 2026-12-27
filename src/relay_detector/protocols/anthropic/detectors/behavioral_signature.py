@@ -19,10 +19,11 @@ import json
 import re
 
 from ....core.models import DetectorResult
+from ..client import AnthropicAPIError
 from .base import ActiveDetector
 
 
-MAX_TOKENS = 350
+MAX_TOKENS = 1024
 
 
 def _load_signatures() -> list[dict]:
@@ -45,13 +46,13 @@ class BehavioralSignatureDetector(ActiveDetector):
             return self._result("skip", 0.0, {"reason": "no signatures loaded"})
 
         results: list[dict] = []
+        errors: list[str] = []
         weighted_hits = 0.0
         max_weight = 0.0
 
         for sig in signatures:
             w = float(sig.get("weight", 1.0))
             max_weight += w
-            messages: list[dict] = []
             kwargs: dict = {
                 "model": model,
                 "max_tokens": MAX_TOKENS,
@@ -63,11 +64,35 @@ class BehavioralSignatureDetector(ActiveDetector):
             try:
                 _req, resp, _h, _lat = await client.messages_create(**kwargs)
             except Exception as e:  # noqa: BLE001
+                err_msg = str(e)
+                errors.append(err_msg)
                 results.append(
-                    {"id": sig["id"], "hit": False, "error": str(e), "weight": w}
+                    {"id": sig["id"], "hit": False, "error": err_msg, "weight": w}
                 )
                 continue
             text = _join_text(resp.get("content"))
+            if not text.strip() and resp.get("stop_reason") == "max_tokens":
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["thinking"] = {"type": "disabled"}
+                try:
+                    _req2, resp2, _h2, _lat2 = await client.messages_create(**retry_kwargs)
+                    resp = resp2
+                    text = _join_text(resp.get("content"))
+                except AnthropicAPIError as e2:
+                    if e2.status != 400:
+                        err_msg = str(e2)
+                        errors.append(err_msg)
+                        results.append(
+                            {"id": sig["id"], "hit": False, "error": err_msg, "weight": w}
+                        )
+                        continue
+                except Exception as e2:  # noqa: BLE001
+                    err_msg = str(e2)
+                    errors.append(err_msg)
+                    results.append(
+                        {"id": sig["id"], "hit": False, "error": err_msg, "weight": w}
+                    )
+                    continue
             hit = _evaluate(text, sig)
             results.append(
                 {
@@ -79,6 +104,19 @@ class BehavioralSignatureDetector(ActiveDetector):
             )
             if hit:
                 weighted_hits += w
+
+        if errors:
+            return self._result(
+                "error",
+                0.0,
+                {
+                    "signatures": results,
+                    "hits": sum(1 for r in results if r.get("hit")),
+                    "total": len(results),
+                    "error_count": len(errors),
+                },
+                error=errors[0],
+            )
 
         score = (weighted_hits / max_weight * 100.0) if max_weight else 0.0
         status = "pass" if score >= 70 else "fail"
