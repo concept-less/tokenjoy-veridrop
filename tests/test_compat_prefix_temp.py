@@ -10,6 +10,7 @@ from relay_detector.protocols.anthropic.client import (
 )
 from relay_detector.protocols.anthropic.config import lookup_model, models_match as anthropic_match
 from relay_detector.protocols.anthropic.detectors.knowledge import _applies, _grade
+from relay_detector.protocols.anthropic.detectors.structured_output import StructuredOutputDetector
 from relay_detector.protocols.anthropic.detectors.thinking_signature import _adaptive_effort_for_model
 from relay_detector.protocols.gemini.config import models_match as gemini_match
 from relay_detector.protocols.openai.client import (
@@ -174,3 +175,152 @@ def test_openai_stream_retries_once_without_temperature_on_400():
             await client.aclose()
 
     asyncio.run(run())
+
+
+def _tool_use_response(model: str, *, include_thinking: bool = False) -> dict:
+    content = []
+    if include_thinking:
+        content.append({"type": "thinking", "thinking": "checking weather", "signature": "sig_123"})
+    content.append({
+        "type": "tool_use",
+        "id": "toolu_01abc",
+        "name": "get_weather",
+        "input": {"city": "Tokyo", "unit": "celsius"},
+    })
+    return {
+        "id": "msg_1",
+        "model": model,
+        "stop_reason": "tool_use",
+        "content": content,
+    }
+
+
+def test_structured_output_primary_any_succeeds():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        return httpx.Response(200, json=_tool_use_response(payload["model"]))
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await StructuredOutputDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert res.details["tool_choice_mode"] == "any"
+            assert len(seen) == 1
+            assert seen[0]["tool_choice"] == {"type": "any"}
+            assert "thinking" not in seen[0]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_structured_output_fallback_disables_thinking():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "Thinking may not be enabled when tool_choice forces tool use."}})
+        return httpx.Response(200, json=_tool_use_response(payload["model"]))
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await StructuredOutputDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert res.details["tool_choice_mode"] == "any_thinking_disabled"
+            assert len(seen) == 2
+            assert seen[1]["thinking"] == {"type": "disabled"}
+            assert seen[1]["tool_choice"] == {"type": "any"}
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_structured_output_fallback_omits_tool_choice():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if len(seen) <= 2:
+            return httpx.Response(400, json={"error": {"message": "upstream rejected the request as invalid"}})
+        return httpx.Response(200, json=_tool_use_response(payload["model"], include_thinking=True))
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await StructuredOutputDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "pass"
+            assert res.score == 100.0
+            assert res.details["tool_choice_mode"] == "auto_fallback"
+            assert len(seen) == 3
+            assert "tool_choice" not in seen[2]
+            assert seen[2]["max_tokens"] == 2048
+            assert "thinking" not in seen[2]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_structured_output_fallback_plain_text_fails():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if len(seen) <= 2:
+            return httpx.Response(400, json={"error": {"message": "invalid_request_error"}})
+        return httpx.Response(200, json={
+            "id": "msg_1",
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "It is sunny in Tokyo."}],
+        })
+
+    async def run():
+        client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await StructuredOutputDetector().run(client, "anthropic/claude-opus-5-6")
+            assert res.status == "fail"
+            assert res.score == 0.0
+            assert res.details["tool_choice_mode"] == "auto_fallback"
+            assert len(seen) == 3
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_structured_output_no_fallback_on_non_compat_errors():
+    cases = [
+        (500, "internal server error"),
+        (400, "Your credit balance is too low"),
+        (400, "model_not_found: unknown model"),
+    ]
+    for status, msg in cases:
+        seen = []
+
+        def handler(request: httpx.Request, s=status, m=msg) -> httpx.Response:
+            seen.append(json.loads(request.content))
+            return httpx.Response(s, json={"error": {"message": m}})
+
+        async def run():
+            client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+            try:
+                res = await StructuredOutputDetector().run(client, "anthropic/claude-opus-5-6")
+                assert res.status == "error"
+                assert len(seen) == 1
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())

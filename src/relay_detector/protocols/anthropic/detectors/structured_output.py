@@ -14,6 +14,7 @@ Score: 5 mandatory checks × 20 = 100. caller invalid = -10.
 from __future__ import annotations
 
 from ....core.models import DetectorResult
+from ..client import AnthropicAPIError
 from .base import ActiveDetector
 
 
@@ -38,8 +39,29 @@ TOOL_DEF = {
     },
 }
 PROMPT = "What's the current weather in Tokyo? Use celsius."
+AUTO_FALLBACK_PROMPT = (
+    "Use the get_weather tool to check the current weather in Tokyo in celsius. "
+    "Call the tool directly without answering in plain text."
+)
 MAX_TOKENS = 200
+AUTO_FALLBACK_MAX_TOKENS = 2048
 VALID_CALLERS = {"direct", "code_execution_20250825", "code_execution_20260120"}
+_NON_COMPAT_400_PATTERNS = (
+    "credit balance",
+    "usage limits",
+    "insufficient_quota",
+    "billing",
+    "model_not_found",
+    "model not found",
+    "model_not_available",
+    "model not available",
+    "no available channel",
+)
+
+
+def _is_non_compat_400(exc: AnthropicAPIError) -> bool:
+    body = (exc.body or "").lower()
+    return any(pattern in body for pattern in _NON_COMPAT_400_PATTERNS)
 
 
 class StructuredOutputDetector(ActiveDetector):
@@ -48,6 +70,7 @@ class StructuredOutputDetector(ActiveDetector):
     weight = 12.0
 
     async def run(self, client, model: str) -> DetectorResult:
+        tool_choice_mode = "any"
         try:
             _req, resp, _h, _lat = await client.messages_create(
                 model=model,
@@ -57,6 +80,36 @@ class StructuredOutputDetector(ActiveDetector):
                 tool_choice={"type": "any"},
                 messages=[{"role": "user", "content": PROMPT}],
             )
+        except AnthropicAPIError as e:
+            if e.status != 400 or _is_non_compat_400(e):
+                return self._result("error", 0.0, error=str(e))
+            tool_choice_mode = "any_thinking_disabled"
+            try:
+                _req, resp, _h, _lat = await client.messages_create(
+                    model=model,
+                    max_tokens=MAX_TOKENS,
+                    temperature=0,
+                    thinking={"type": "disabled"},
+                    tools=[TOOL_DEF],
+                    tool_choice={"type": "any"},
+                    messages=[{"role": "user", "content": PROMPT}],
+                )
+            except AnthropicAPIError as e2:
+                if e2.status != 400 or _is_non_compat_400(e2):
+                    return self._result("error", 0.0, error=str(e2))
+                tool_choice_mode = "auto_fallback"
+                try:
+                    _req, resp, _h, _lat = await client.messages_create(
+                        model=model,
+                        max_tokens=AUTO_FALLBACK_MAX_TOKENS,
+                        temperature=0,
+                        tools=[TOOL_DEF],
+                        messages=[{"role": "user", "content": AUTO_FALLBACK_PROMPT}],
+                    )
+                except Exception as e3:  # noqa: BLE001
+                    return self._result("error", 0.0, error=str(e3))
+            except Exception as e2:  # noqa: BLE001
+                return self._result("error", 0.0, error=str(e2))
         except Exception as e:  # noqa: BLE001
             return self._result("error", 0.0, error=str(e))
 
@@ -97,6 +150,7 @@ class StructuredOutputDetector(ActiveDetector):
                     "content_block_types": block_types,
                     "stop_reason": resp.get("stop_reason"),
                     "text_response": text_excerpt,
+                    "tool_choice_mode": tool_choice_mode,
                 },
             )
 
@@ -171,5 +225,6 @@ class StructuredOutputDetector(ActiveDetector):
                 "sub_checks": sub,
                 "content_block_types": block_types,
                 "stop_reason": resp.get("stop_reason"),
+                "tool_choice_mode": tool_choice_mode,
             },
         )
