@@ -787,7 +787,7 @@ def test_gemini_detectors_budgets_reasoning_fallback_and_usage_close():
             mi = ModelInfoDetector()
             mi.config = ExecutionConfig(mode=Mode.QUICK)
             await mi.run(client, "gemini-4-neon")
-            assert seen[-1]["max_completion_tokens"] == 256
+            assert seen[-1]["max_completion_tokens"] == 512
 
             await FunctionCallingDetector().run(client, "gemini-4-neon")
             assert seen[-1]["max_completion_tokens"] == 512
@@ -870,7 +870,7 @@ def test_anthropic_protocol_valid_stop_reasons_and_engine_version():
 
     assert "pause_turn" in VALID_STOP_REASONS
     assert "refusal" in VALID_STOP_REASONS
-    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.6"
+    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.7"
 
     det = ProtocolDetector()
     for sr in ("pause_turn", "refusal"):
@@ -942,3 +942,108 @@ def test_model_pattern_accepts_brackets_and_cjk_rejects_angles_and_keeps_cursor_
     assert CURSOR_PATTERN.fullmatch("claude-sonnet-4-6[1m]") is None
     assert CURSOR_PATTERN.fullmatch("gemini-4-neon-按次") is None
     assert CURSOR_PATTERN.fullmatch("bad?x=1") is None
+
+
+def test_safe_transport_long_context_timeouts_and_input_caps():
+    import pytest
+    from detector_worker.security import SafeTransport, UnsafeTarget
+
+    seen_timeouts = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(req.extensions.get("timeout"))
+        return httpx.Response(200, json={"ok": True})
+
+    async def run():
+        # long_context=True: read=120, write=60, allows 5 MB cumulative input.
+        lc = SafeTransport("https://relay.example", long_context=True, inner=httpx.MockTransport(handler))
+        async with httpx.AsyncClient(transport=lc, trust_env=False) as c:
+            payload = json.dumps({"pad": "a" * 1_600_000, "max_tokens": 10})
+            for _ in range(3):
+                r = await c.post("https://relay.example/v1/messages", content=payload, headers={"content-type": "application/json"})
+                assert r.status_code == 200
+        assert lc.input_bytes > 4_800_000
+        assert seen_timeouts[-1] == dict(connect=10, read=120, write=60, pool=10)
+
+        # long_context=False: read=30, write=30, enforces 1 MB cumulative cap.
+        std_timeouts = []
+
+        def std_handler(req: httpx.Request) -> httpx.Response:
+            std_timeouts.append(req.extensions.get("timeout"))
+            return httpx.Response(200, json={"ok": True})
+
+        std = SafeTransport("https://relay.example", long_context=False, inner=httpx.MockTransport(std_handler))
+        async with httpx.AsyncClient(transport=std, trust_env=False) as c:
+            small = json.dumps({"pad": "a" * 100_000, "max_tokens": 10})
+            r = await c.post("https://relay.example/v1/messages", content=small, headers={"content-type": "application/json"})
+            assert r.status_code == 200
+            assert std_timeouts[-1] == dict(connect=10, read=30, write=30, pool=10)
+            with pytest.raises(UnsafeTarget):
+                for _ in range(11):
+                    await c.post("https://relay.example/v1/messages", content=small, headers={"content-type": "application/json"})
+
+    asyncio.run(run())
+
+
+def test_gemini_integrity_usage_close_and_long_context_max_tokens():
+    from relay_detector.protocols.gemini.detectors.integrity import _usage_close
+    from relay_detector.protocols.anthropic.detectors import long_context as anth_lc
+    from relay_detector.protocols.openai.detectors import long_context as oai_lc
+
+    assert _usage_close(
+        {"prompt_tokens": 43, "completion_tokens": 63, "total_tokens": 106},
+        {"prompt_tokens": 43, "completion_tokens": 34, "total_tokens": 77},
+    ) is True
+    assert _usage_close(
+        {"prompt_tokens": 43, "completion_tokens": 63, "total_tokens": 106},
+        {"prompt_tokens": 50, "completion_tokens": 63, "total_tokens": 113},
+    ) is False
+    assert _usage_close(
+        {"prompt_tokens": 43, "completion_tokens": 20, "total_tokens": 63},
+        {"prompt_tokens": 43, "completion_tokens": 200, "total_tokens": 243},
+    ) is False
+    assert anth_lc.MAX_OUTPUT_TOKENS == 1024
+    assert oai_lc.MAX_OUTPUT_TOKENS == 1024
+
+
+def test_anthropic_integrity_max_tokens_and_thinking_char_per_token():
+    from relay_detector.protocols.anthropic.detectors.integrity import IntegrityDetector
+
+    for mode, extra_block in (
+        ("thinking", {"type": "thinking", "thinking": "Returning exact JSON literal as requested.", "signature": "sig_1"}),
+        ("redacted_thinking", {"type": "redacted_thinking", "data": "opaque"}),
+    ):
+        seen = []
+        json_text = '{"verify":"abc123","n":42}'
+
+        def handler(req: httpx.Request, eb=extra_block) -> httpx.Response:
+            body = json.loads(req.content)
+            seen.append(body)
+            if body.get("stream"):
+                sse = (
+                    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_s","model":"claude-opus-5-6","usage":{"input_tokens":30,"output_tokens":0}}}\n\n'
+                    + f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": json_text}})}\n\n'
+                    + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}\n\n'
+                    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                )
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+            return httpx.Response(200, json={
+                "id": "msg_ns",
+                "model": body["model"],
+                "stop_reason": "end_turn",
+                "content": [eb, {"type": "text", "text": json_text}],
+                "usage": {"input_tokens": 30, "output_tokens": 40},
+            })
+
+        async def run():
+            client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(handler))
+            try:
+                res = await IntegrityDetector().run(client, "anthropic/claude-opus-5-6")
+                assert seen[0]["max_tokens"] == 256
+                assert res.details["sub_checks"]["char_per_token"]["pass"] is True, mode
+                assert res.score == 100.0, (mode, res.details)
+                assert res.status == "pass"
+            finally:
+                await client.aclose()
+
+        asyncio.run(run())

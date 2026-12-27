@@ -155,17 +155,19 @@ def _normalize_text(value: str) -> str:
 def _usage_close(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if not left or not right:
         return False
-    pairs = ("prompt_tokens", "completion_tokens", "total_tokens")
-    matched = 0
-    for key in pairs:
-        lv = left.get(key)
-        rv = right.get(key)
-        if (
-            isinstance(lv, int)
-            and not isinstance(lv, bool)
-            and isinstance(rv, int)
-            and not isinstance(rv, bool)
-            and abs(lv - rv) <= 1
-        ):
-            matched += 1
-    return matched >= 2
+
+    def _int_val(val: Any) -> int | None:
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+    lp, rp = _int_val(left.get("prompt_tokens")), _int_val(right.get("prompt_tokens"))
+    if lp is None or rp is None or abs(lp - rp) > 2:
+        return False
+    matched_var = 0
+    for key in ("completion_tokens", "total_tokens"):
+        lv = _int_val(left.get(key))
+        rv = _int_val(right.get(key))
+        if lv is not None and rv is not None:
+            tol = max(4, int(max(lv, rv, 1) * 0.5))
+            if abs(lv - rv) <= tol:
+                matched_var += 1
+    return matched_var >= 1

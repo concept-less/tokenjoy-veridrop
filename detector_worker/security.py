@@ -199,7 +199,7 @@ class SafeTransport(httpx.AsyncBaseTransport):
             if self.catalog_path is not None and raw:
                 raise UnsafeTarget()
             self.input_bytes += len(raw)
-            if len(raw) > (1_500_000 if self.long_context else 150_000) or self.input_bytes > (4_000_000 if self.long_context else 1_000_000):
+            if len(raw) > (2_000_000 if self.long_context else 150_000) or self.input_bytes > (8_000_000 if self.long_context else 1_000_000):
                 raise UnsafeTarget()
             if raw:
                 body = json.loads(raw)
@@ -210,8 +210,10 @@ class SafeTransport(httpx.AsyncBaseTransport):
                 if self.output_tokens > 65536:
                     raise UnsafeTarget()
             request.headers['accept-encoding'] = 'identity'
-            # Upstream long-context request overrides cannot lift the per-request cap.
-            request.extensions['timeout'] = dict(connect=10, read=30, write=30, pool=10)
+            # Keep non-long-context timeouts tight; allow longer reads/writes for 200k probes.
+            read_timeout = 120 if self.long_context else 30
+            write_timeout = 60 if self.long_context else 30
+            request.extensions['timeout'] = dict(connect=10, read=read_timeout, write=write_timeout, pool=10)
             response = await self.inner.handle_async_request(request)
             if 300 <= response.status_code < 400:
                 raise UnsafeTarget()

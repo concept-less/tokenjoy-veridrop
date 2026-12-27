@@ -6,7 +6,7 @@ from relay_detector.core.models import ExecutionConfig, Mode
 from relay_detector.core.scorer import effective_verdict, fatal_run_error
 from .security import SafeTransport
 
-ENGINE_VERSION = 'veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.6'
+ENGINE_VERSION = 'veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.7'
 LABELS = {
     'identity': 'Identity consistency', 'behavioral_signature': 'Behavioral probes',
     'thinking_signature': 'Thinking signature fields', 'consistency': 'Model consistency',
@@ -75,8 +75,9 @@ async def run_detection(spec, key, *, transport=None):
     client_type = getattr(clients, {'anthropic': 'AnthropicClient', 'openai': 'OpenAIChatClient',
                                    'gemini': 'GeminiClient'}[protocol])
     transport = transport or SafeTransport(spec['base_url'], long_context=spec['long_context'])
+    overall_timeout_s = 300 if (spec['long_context'] and protocol != 'gemini') else 210
     config = ExecutionConfig(mode=Mode.FULL, max_concurrent=1,
-        request_timeout_s=30, overall_timeout_s=210, use_cache=False, persist_cache=False,
+        request_timeout_s=30, overall_timeout_s=overall_timeout_s, use_cache=False, persist_cache=False,
         include_long_context=spec['long_context'] and protocol != 'gemini',
         include_long_context_extreme=False)
     client = client_type(base_url=spec['base_url'], api_key=key, timeout=30, transport=transport)

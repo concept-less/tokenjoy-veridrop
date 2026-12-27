@@ -45,7 +45,7 @@ FAIL_THRESHOLD = 1      # ≤1 → fail (stop probing higher tiers)
 # Headroom for the response so the model can recite three IDs comfortably.
 # Reasoning models (o1/o3/gpt-5) burn extra reasoning tokens, so leave a
 # generous buffer or finish_reason=length cuts off the answer mid-list.
-MAX_OUTPUT_TOKENS = 256
+MAX_OUTPUT_TOKENS = 1024
 
 
 def _tier_timeout_s(target_tokens: int) -> float:

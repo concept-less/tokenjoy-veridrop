@@ -27,7 +27,7 @@ PROBE_PROMPT = (
     "Reply with exactly this JSON literal and nothing else: "
     '{"verify":"abc123","n":42}'
 )
-PROBE_MAX_TOKENS = 80
+PROBE_MAX_TOKENS = 256
 
 # Heuristic char/token bounds. English text averages ~3-4 chars/token; we
 # allow a wide window since responses can include whitespace/punctuation.
@@ -138,10 +138,16 @@ class IntegrityDetector(ActiveDetector):
         if ratio >= SIMILARITY_PASS:
             score += SUB_CHECK_WEIGHT
 
-        # Check 2: char/token ratio reasonable
+        # Check 2: char/token ratio reasonable (include thinking block text when present)
+        thinking_chars, has_redacted_thinking = _thinking_stats(ns_resp.get("content"))
+        measured_chars = len(ns_text) + thinking_chars
         if ns_output > 0 and ns_text:
-            cpt = len(ns_text) / ns_output
-            ok = CHARS_PER_TOKEN_MIN <= cpt <= CHARS_PER_TOKEN_MAX
+            cpt = measured_chars / ns_output
+            ok = (
+                cpt <= CHARS_PER_TOKEN_MAX
+                if has_redacted_thinking
+                else CHARS_PER_TOKEN_MIN <= cpt <= CHARS_PER_TOKEN_MAX
+            )
             sub["char_per_token"] = {"value": round(cpt, 2), "pass": ok}
             if ok:
                 score += SUB_CHECK_WEIGHT
@@ -201,6 +207,24 @@ class IntegrityDetector(ActiveDetector):
         details["sub_checks"] = sub
         status = "pass" if score >= 70 else "fail"
         return self._result(status, score, details)
+
+
+def _thinking_stats(content) -> tuple[int, bool]:
+    if not isinstance(content, list):
+        return 0, False
+    thinking_chars = 0
+    has_redacted = False
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "thinking":
+            t = b.get("thinking")
+            if isinstance(t, str):
+                thinking_chars += len(t)
+        elif btype == "redacted_thinking":
+            has_redacted = True
+    return thinking_chars, has_redacted
 
 
 def _join_text_blocks(content) -> str:

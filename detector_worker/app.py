@@ -124,7 +124,7 @@ class Jobs:
 
 
 def create_app(*, service_token=None, engine=None, concurrency=2, capacity=12,
-               job_timeout=240, retention=86400, max_records=2048, report_dir=None,
+               job_timeout=360, retention=86400, max_records=2048, report_dir=None,
                catalog_transport_factory=None, catalog_concurrency=4, catalog_timeout=12):
     token = service_token if service_token is not None else os.environ.get('DETECTOR_SERVICE_TOKEN', '')
     if len(token) < 16:

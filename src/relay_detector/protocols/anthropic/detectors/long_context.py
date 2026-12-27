@@ -37,7 +37,7 @@ PARTIAL_THRESHOLD = 2
 # Anthropic's max_tokens caps the OUTPUT, not the input. 256 is enough for
 # the model to recite three IDs comfortably; some Anthropic models burn
 # extra tokens on adaptive thinking, so leave headroom.
-MAX_OUTPUT_TOKENS = 256
+MAX_OUTPUT_TOKENS = 1024
 QUESTION_BUFFER = 1500
 TOKEN_COUNT_MARGIN = 500
 MAX_TOKEN_COUNT_ATTEMPTS = 2
