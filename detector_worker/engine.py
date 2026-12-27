@@ -6,7 +6,7 @@ from relay_detector.core.models import ExecutionConfig, Mode
 from relay_detector.core.scorer import effective_verdict, fatal_run_error
 from .security import SafeTransport
 
-ENGINE_VERSION = 'veridrop-e87ed92ae37250f87a6503b321c0bc7109618008-tokenjoy.1'
+ENGINE_VERSION = 'veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.2'
 LABELS = {
     'identity': 'Identity consistency', 'behavioral_signature': 'Behavioral probes',
     'thinking_signature': 'Thinking signature fields', 'consistency': 'Model consistency',

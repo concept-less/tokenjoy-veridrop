@@ -2,10 +2,18 @@
 
 Private, self-hosted model protocol and behavioral probes based on
 [Veridrop](https://github.com/canarybyte/veridrop), pinned to
-`e87ed92ae37250f87a6503b321c0bc7109618008`. Copyright and AGPL-3.0-or-later
-terms are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+`755ec2c8405015a22e3cf03693fb753528e2d382` (2026-12-17). Note: upstream commits
+between `e87ed92ae37250f87a6503b321c0bc7109618008` and
+`755ec2c8405015a22e3cf03693fb753528e2d382` are documentation/report-only
+(`README.md`, `SECURITY.md`, `reports/2026-11.md`, `reports/2026-12.md`); there
+are no `src/relay_detector` or detector-name changes in the public upstream
+repository. Newer hosted-service probes (such as GPT-6.3 Astra mentioned in the
+2026-12 report) are not published in `canarybyte/veridrop`. Copyright and
+AGPL-3.0-or-later terms are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Corresponding modified source: https://github.com/Alaiked/tokenjoy-veridrop.
+Adaptation origin: https://github.com/Alaiked/tokenjoy-veridrop
+(commit `460f3f5c56ebff74c758cc2ab4b7e326492a4b42`).
+Corresponding modified source: https://github.com/concept-less/tokenjoy-veridrop.
 Publish the exact source revision used to build your image, including further
 modifications, and make it available to network users under AGPL section 13.
 This repository contains the worker and vendored engine, not the upstream web
@@ -23,6 +31,11 @@ python -m venv .venv
 pip install -r requirements-dev.txt
 python -m pytest tests -q
 docker build -t tokenjoy-veridrop:local .
+# Multi-arch build and push:
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/concept-less/tokenjoy-veridrop:latest \
+  -t ghcr.io/concept-less/tokenjoy-veridrop:<short-sha> \
+  --push .
 ```
 
 Windows: activate `.venv/Scripts/Activate.ps1`. The suite uses synthetic secrets,

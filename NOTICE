@@ -3,7 +3,7 @@ Copyright 2026 TokenJoy contributors. AGPL-3.0-or-later.
 
 Includes Veridrop / relay-detector source by canarybyte and its contributors.
 Upstream: https://github.com/canarybyte/veridrop
-Fixed revision: e87ed92ae37250f87a6503b321c0bc7109618008
+Fixed revision: 755ec2c8405015a22e3cf03693fb753528e2d382 (2026-12-17; no src/relay_detector changes since e87ed92ae37250f87a6503b321c0bc7109618008, docs/reports only)
 Upstream license: GNU Affero General Public License version 3 or later.
 Full license text is preserved in LICENSE.
 
@@ -21,6 +21,8 @@ GET-only fixed-path query allowlist and no partial catalog on budget exhaustion.
 Fake-IP DNS compatibility: benchmark-only system answers may use one bounded
 fixed public DoH lookup; connection-time public-IP and TLS validation remain.
 
-Corresponding modified source: https://github.com/Alaiked/tokenjoy-veridrop
+Adaptation origin: https://github.com/Alaiked/tokenjoy-veridrop (base commit 460f3f5c56ebff74c758cc2ab4b7e326492a4b42)
+Sync update (2026-12-27): bumped upstream reference SHA to 755ec2c8405015a22e3cf03693fb753528e2d382 and ENGINE_VERSION to tokenjoy.2; preserved all TokenJoy hardening modifications.
+Corresponding modified source: https://github.com/concept-less/tokenjoy-veridrop
 Operators must provide users the actual corresponding source of their running
 version, including any further changes, as required by AGPL section 13.
