@@ -15,6 +15,7 @@ import importlib.resources as resources
 import json
 import re
 
+from ....core.model_names import normalize_model_id
 from ....core.models import DetectorResult
 from .base import ActiveDetector
 
@@ -113,7 +114,7 @@ class KnowledgeDetector(ActiveDetector):
 
 
 def _norm_model(model: str) -> str:
-    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model)
 
 
 def _applies(q: dict, model: str) -> bool:

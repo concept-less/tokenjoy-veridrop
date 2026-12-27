@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from ...core.model_names import normalize_model_id
 from ...core.models import UsageMetrics
 
 if TYPE_CHECKING:
@@ -52,8 +53,7 @@ def normalize_gemini_base_url(base_url: str) -> str:
 
 def _normalize_gemini_model_id(model_id: str) -> str:
     """Strip channel prefixes and canonicalize separators for Gemini IDs."""
-    leaf = model_id.rsplit("/", 1)[-1]
-    return leaf.lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model_id)
 
 
 def _sanitize_body(

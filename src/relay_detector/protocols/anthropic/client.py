@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ...core.model_names import normalize_model_id
 from ...core.models import StreamEvent, UsageMetrics
 
 if TYPE_CHECKING:
@@ -42,13 +43,14 @@ PARAM_DEPRECATIONS: dict[str, tuple[str, ...]] = {
     "claude-opus-4-9": ("temperature",),
     "claude-opus-5": ("temperature",),
     "claude-sonnet-5": ("temperature",),
+    "claude-haiku-5": ("temperature",),
     "claude-fable-5": ("temperature",),
 }
-_NEXT_GEN_NO_TEMP_RE = re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9](?:[-]|$)")
+_NEXT_GEN_NO_TEMP_RE = re.compile(r"^claude-(?:opus|sonnet|haiku|fable)-[5-9](?:[-]|$)")
 
 
 def _normalize_model_leaf(model: str) -> str:
-    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model)
 
 
 def _sanitize_body(
@@ -186,9 +188,13 @@ class AnthropicClient:
         body.pop("stream", None)
         body.pop("max_tokens", None)
         body.pop("temperature", None)
+        timeout = body.pop("request_timeout_s", None)
         body = _sanitize_body(body)
         start = time.perf_counter()
-        resp = await self._client.post("/v1/messages/count_tokens", json=body)
+        kwargs: dict[str, Any] = {"json": body}
+        if timeout is not None:
+            kwargs["timeout"] = float(timeout)
+        resp = await self._client.post("/v1/messages/count_tokens", **kwargs)
         latency_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code >= 400:
             raise AnthropicAPIError(resp.status_code, resp.text, resp.headers)

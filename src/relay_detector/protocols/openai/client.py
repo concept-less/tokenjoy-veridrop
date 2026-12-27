@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ...core.model_names import normalize_model_id
 from ...core.models import UsageMetrics
 
 if TYPE_CHECKING:
@@ -58,8 +59,7 @@ def normalize_openai_base_url(base_url: str) -> str:
 def _normalize_openai_model_id(model_id: str) -> str:
     """Strip channel prefixes and canonicalize separators (`openai/gpt-6.3-astra`
     and `gpt-5_4` map to the same family bucket as `gpt-6.3-astra` / `gpt-5.4`)."""
-    leaf = model_id.rsplit("/", 1)[-1]
-    return leaf.lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model_id)
 
 
 def _rejects_temperature(model_id: str) -> bool:

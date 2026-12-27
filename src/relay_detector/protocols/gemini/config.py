@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ...core.model_names import normalize_model_id
 from ...core.models import Mode
 
 
@@ -62,6 +63,6 @@ def models_match(request_model: str, response_model: str) -> bool:
     """
     if not request_model or not response_model:
         return False
-    a = request_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
-    b = response_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    a = normalize_model_id(request_model)
+    b = normalize_model_id(response_model)
     return a == b or a.startswith(b) or b.startswith(a)

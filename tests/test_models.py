@@ -79,12 +79,19 @@ async def test_one_get_to_fixed_catalog_path_with_bearer_only(base, path):
     assert not request.content and not request.url.query
 
 
-@pytest.mark.parametrize('response', [
-    httpx.Response(401, json={'error': KEY}), httpx.Response(429, text=KEY),
-    httpx.Response(500, text=KEY), httpx.Response(200, text=KEY),
-    httpx.Response(200, json={'error': KEY}), httpx.Response(200, json={'data': [1]}),
-    httpx.Response(302, headers={'location': 'https://127.0.0.1/'})])
-async def test_remote_errors_never_reflect_key_or_retry(response):
+@pytest.mark.parametrize('response,expected_code', [
+    (httpx.Response(401, json={'error': KEY}), 'catalog_auth_failed'),
+    (httpx.Response(403, headers={'cf-ray': 'abc-SJC'}, text=KEY), 'catalog_blocked'),
+    (httpx.Response(403, headers={'content-type': 'text/html'}, text=KEY), 'catalog_blocked'),
+    (httpx.Response(404, text=KEY), 'catalog_not_found'),
+    (httpx.Response(429, text=KEY), 'catalog_rate_limited'),
+    (httpx.Response(500, text=KEY), 'catalog_upstream_error'),
+    (httpx.Response(200, text=KEY), 'catalog_bad_format'),
+    (httpx.Response(200, json={'error': KEY}), 'catalog_bad_format'),
+    (httpx.Response(200, json={'data': [1]}), 'catalog_bad_format'),
+    (httpx.Response(302, headers={'location': 'https://127.0.0.1/'}), 'model_catalog_unavailable'),
+])
+async def test_remote_errors_never_reflect_key_or_retry(response, expected_code):
     seen = []
     def handler(r):
         seen.append(r)
@@ -93,7 +100,7 @@ async def test_remote_errors_never_reflect_key_or_retry(response):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://worker') as c:
         r = await c.post('/models', json=BODY, headers=TOKEN)
     assert r.status_code == 502
-    assert r.json() == {'detail': 'model_catalog_unavailable'}
+    assert r.json() == {'detail': expected_code}
     assert KEY not in r.text and len(seen) == (2 if response.status_code in (401, 403) else 1)
 
 

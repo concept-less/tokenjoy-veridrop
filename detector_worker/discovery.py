@@ -10,12 +10,12 @@ from .security import SafeTransport, UnsafeTarget, validate_url
 MODEL_PATTERN = re.compile(r'[^\x00-\x1f\x7f\s<>](?:[^\x00-\x1f\x7f<>]{0,126}[^\x00-\x1f\x7f\s<>])?\Z')
 CURSOR_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}\Z')
 FAMILY_PATTERNS = (
-    ('anthropic', re.compile(r'(?:anthropic\.)?(?:claude|opus|sonnet|haiku|fable)(?:[-.:]|$)', re.I)),
-    ('openai', re.compile(r'(?:gpt|chatgpt|codex)(?:[-.]|$)|o[134](?:[-.]|$)', re.I)),
-    ('gemini', re.compile(r'gemini(?:[-.]|$)', re.I)),
+    ('anthropic', re.compile(r'(?:^|[^a-z0-9])(?:claude(?:[-.:]|$)|(?:opus|sonnet|haiku|fable)[-.:][0-9])', re.I)),
+    ('openai', re.compile(r'(?:^|[^a-z0-9])(?:gpt|chatgpt|codex|o[134])(?:[-.]|$)', re.I)),
+    ('gemini', re.compile(r'(?:^|[^a-z0-9])gemini(?:[-.]|$)', re.I)),
 )
 _NON_CHAT_MODEL_RE = re.compile(
-    r'(?:^|[-._:/])(?:image|imagen|audio|realtime|transcribe|tts|whisper|embedding|embed|moderation|rerank|video|sora|veo|dall-e|alpha-search)(?:$|[-._:/0-9])',
+    r'(?:^|[-._:/])(?:image|imagen|audio|realtime|live|transcribe|tts|whisper|embedding|embed|moderation|rerank|video|sora|veo|dall-e|alpha-search|nano-banana|robotics)(?:$|[-._:/0-9])',
     re.I,
 )
 
@@ -24,6 +24,26 @@ class CatalogError(Exception):
     def __init__(self, code='model_catalog_unavailable', status=502):
         self.code, self.status = code, status
         super().__init__(code)
+
+
+def _catalog_error_for_response(response: httpx.Response) -> CatalogError:
+    status = response.status_code
+    if status in (401, 403):
+        if status == 403 and (
+            'cf-ray' in response.headers
+            or 'cf-mitigated' in response.headers
+            or response.headers.get('server', '').lower().startswith('cloudflare')
+            or 'text/html' in response.headers.get('content-type', '').lower()
+        ):
+            return CatalogError('catalog_blocked', 502)
+        return CatalogError('catalog_auth_failed', 502)
+    if status in (404, 405):
+        return CatalogError('catalog_not_found', 502)
+    if status == 429:
+        return CatalogError('catalog_rate_limited', 502)
+    if status >= 500:
+        return CatalogError('catalog_upstream_error', 502)
+    return CatalogError('model_catalog_unavailable', 502)
 
 
 def validate_credentials(base_url, key):
@@ -41,9 +61,8 @@ def validate_credentials(base_url, key):
 def model_family(ident):
     if _NON_CHAT_MODEL_RE.search(ident):
         return None
-    leaf = ident.rsplit('/', 1)[-1]
     for family, pattern in FAMILY_PATTERNS:
-        if pattern.match(leaf):
+        if pattern.search(ident):
             return family
     return None
 
@@ -100,11 +119,14 @@ class ModelCatalog:
                     native = True
                     continue
                 if response.status_code != 200:
-                    raise CatalogError()
-                payload = response.json()
+                    raise _catalog_error_for_response(response)
+                try:
+                    payload = response.json()
+                except ValueError:
+                    raise CatalogError('catalog_bad_format', 502) from None
                 rows = payload.get('data') if isinstance(payload, dict) else None
                 if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                    raise CatalogError()
+                    raise CatalogError('catalog_bad_format', 502)
                 total_rows += len(rows)
                 if total_rows > 2048 or ('has_more' in payload and type(payload['has_more']) is not bool):
                     raise CatalogError()

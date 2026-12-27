@@ -8,9 +8,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ...core.model_names import normalize_model_id
 from ...core.models import Mode
 
-_NEXT_GEN_CLAUDE_RE = re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9](?:[-]|$)")
+_NEXT_GEN_CLAUDE_RE = re.compile(r"^claude-(?:opus|sonnet|haiku|fable)-[5-9](?:[-]|$)")
 
 
 # --- Weights (DESIGN.md §2) -----------------------------------------------
@@ -177,6 +178,26 @@ MODELS: dict[str, ModelInfo] = {
         supports_extended_thinking=True,
         supports_adaptive_thinking=True,
     ),
+    "claude-haiku-5-5": ModelInfo(
+        alias="claude-haiku-5-5",
+        aliases=("claude-haiku-5-5",),
+        context_tokens=200_000,
+        max_output_tokens=64_000,
+        pdf_page_max=100,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-haiku-5": ModelInfo(
+        alias="claude-haiku-5",
+        aliases=("claude-haiku-5",),
+        context_tokens=200_000,
+        max_output_tokens=64_000,
+        pdf_page_max=100,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
     "claude-haiku-4-5": ModelInfo(
         alias="claude-haiku-4-5",
         aliases=("claude-haiku-4-5",),
@@ -230,8 +251,7 @@ def _normalize_model_id(model_id: str) -> str:
     (e.g. `anthropic/claude-opus-5-6` -> `claude-opus-5-6`,
     `claude-sonnet-4.5` -> `claude-sonnet-4-5`).
     """
-    leaf = model_id.rsplit("/", 1)[-1]
-    return leaf.lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model_id)
 
 
 def lookup_model(model_id: str) -> ModelInfo | None:

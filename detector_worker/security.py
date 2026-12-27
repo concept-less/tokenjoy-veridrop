@@ -218,7 +218,13 @@ class SafeTransport(httpx.AsyncBaseTransport):
             if 300 <= response.status_code < 400:
                 raise UnsafeTarget()
             allowed_catalog_auth = self.catalog_path is not None and response.status_code in (401, 403)
-            if not allowed_catalog_auth and (response.status_code in (401, 402, 403, 408, 429) or response.status_code >= 500):
+            allowed_optional_count_tokens = (
+                self.catalog_path is None
+                and request.url.path.endswith('/messages/count_tokens')
+                and response.status_code >= 500
+            )
+            if (not allowed_catalog_auth and not allowed_optional_count_tokens and
+                    (response.status_code in (401, 402, 403, 408, 429) or response.status_code >= 500)):
                 self.failed = True
             if response.headers.get('content-encoding', 'identity') != 'identity':
                 raise UnsafeTarget()

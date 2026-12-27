@@ -19,6 +19,7 @@ extended because budget_tokens gives us tighter cost control.
 from __future__ import annotations
 
 from ..config import lookup_model
+from ....core.model_names import normalize_model_id
 from ....core.models import DetectorResult
 from .base import ActiveDetector
 
@@ -46,7 +47,7 @@ SIGNATURE_MIN_LEN = 50
 
 
 def _adaptive_effort_for_model(model: str) -> str:
-    normalized = model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    normalized = normalize_model_id(model)
     if normalized.startswith(("claude-opus-4-7", "claude-opus-4-8")):
         return "xhigh"
     return "high"

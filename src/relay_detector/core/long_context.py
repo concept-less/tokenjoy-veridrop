@@ -25,6 +25,8 @@ import random
 import re
 from dataclasses import dataclass
 
+from .model_names import normalize_model_id
+
 
 # Empirical chars-per-token for our synthetic templated filler — varies
 # significantly by tokenizer family. Live-measured against each provider's
@@ -109,6 +111,7 @@ _MODEL_CONTEXT_LIMITS = {
     "o4":             200_000,
     # Anthropic — 1M is now GA on Opus/Sonnet 4.6+ without beta header.
     # Opus 4.7's pricing is flat $5/M with no >200k tier surcharge.
+    "claude-haiku-5":     200_000,
     "claude-haiku-4-5":   200_000,
     "claude-sonnet-4-6": 1_000_000,
     "claude-sonnet-5":   1_000_000,
@@ -140,13 +143,14 @@ _MODEL_CONTEXT_LIMITS = {
 
 _MODEL_CONTEXT_REGEXES: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9]"), 1_000_000),
+    (re.compile(r"^claude-haiku-[5-9]"), 200_000),
     (re.compile(r"^gpt-[5-9]"), 272_000),
     (re.compile(r"^gemini-"), 1_048_576),
 )
 
 
 def _normalize_model_id(model: str) -> str:
-    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    return normalize_model_id(model)
 
 
 def model_context_limit(model: str) -> int:

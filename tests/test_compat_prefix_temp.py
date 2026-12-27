@@ -870,7 +870,7 @@ def test_anthropic_protocol_valid_stop_reasons_and_engine_version():
 
     assert "pause_turn" in VALID_STOP_REASONS
     assert "refusal" in VALID_STOP_REASONS
-    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.7"
+    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.8"
 
     det = ProtocolDetector()
     for sr in ("pause_turn", "refusal"):
@@ -1047,3 +1047,157 @@ def test_anthropic_integrity_max_tokens_and_thinking_char_per_token():
                 await client.aclose()
 
         asyncio.run(run())
+
+
+def test_claude_haiku_5_5_support():
+    from relay_detector.core.long_context import model_context_limit
+    from relay_detector.protocols.anthropic.detectors.thinking_signature import ThinkingSignatureDetector
+
+    info = lookup_model("claude-haiku-5-5")
+    assert info is not None
+    assert info.context_tokens == 200_000
+    assert info.supports_adaptive_thinking is True
+    assert info.supports_extended_thinking is False
+    assert info.new_tokenizer is True
+    assert lookup_model("anthropic/claude-haiku-6-0") is not None
+    assert ThinkingSignatureDetector().applies_to("claude-haiku-5-5") is True
+    assert "temperature" not in anthropic_sanitize_body({"model": "claude-haiku-5-5", "temperature": 0})
+    assert "temperature" not in anthropic_sanitize_body({"model": "anthropic/claude-haiku-6-0", "temperature": 0})
+    assert model_context_limit("claude-haiku-5-5") == 200_000
+    assert model_context_limit("anthropic/claude-haiku-6-0") == 200_000
+
+
+def test_channel_prefixes_discovery_and_models_match():
+    from detector_worker.discovery import model_family
+    from relay_detector.protocols.openai.protocol_templates import _models_match as oai_tpl_match
+
+    assert model_family("【T-蝴蝶人偶】claude-opus-5") == "anthropic"
+    assert model_family("按次满血k-claude-opus-4-8") == "anthropic"
+    assert model_family("【Ais按次】 gemini-3.8-flash") == "gemini"
+    assert model_family("渠道2-gpt-6-sol") == "openai"
+    assert model_family("opus-5-6") == "anthropic"
+
+    assert anthropic_match("【T-蝴蝶人偶】claude-opus-5", "claude-opus-5-20260901") is True
+    assert anthropic_match("按次满血k-claude-opus-4-8", "claude-opus-4-8") is True
+    assert anthropic_match("opus-5-6", "claude-opus-5-6") is True
+    assert gemini_match("【Ais按次】 gemini-3.8-flash", "gemini-3.8-flash") is True
+    assert openai_match("渠道2-gpt-6-sol", "gpt-6-sol") is True
+    assert oai_tpl_match("渠道2-gpt-6-sol", "gpt-6-sol") is True
+
+    # Non-chat live, nano-banana, and robotics models are excluded.
+    for non_chat in (
+        "gemini-live-1",
+        "gemini-4-live",
+        "gpt-live-1-codex",
+        "gemini-nano-banana-3",
+        "gemini-robotics-er-2-preview",
+        "gemini-3.1-flash-live-preview",
+    ):
+        assert model_family(non_chat) is None, non_chat
+    assert model_family("gemini-4-neon") == "gemini"
+    assert model_family("claude-haiku-5-5") == "anthropic"
+
+
+def test_safe_transport_exempts_optional_count_tokens_5xx_only():
+    from detector_worker.security import SafeTransport
+
+    async def run():
+        for status in (500, 501, 502):
+            t = SafeTransport(
+                "https://relay.example",
+                inner=httpx.MockTransport(lambda req, s=status: httpx.Response(s, text="not implemented")),
+            )
+            async with httpx.AsyncClient(transport=t, trust_env=False) as c:
+                r = await c.post("https://relay.example/v1/messages/count_tokens", json={"model": "claude-opus-5-6", "messages": []})
+                assert r.status_code == status
+                assert t.failed is False, status
+
+        for status in (401, 403, 429):
+            t = SafeTransport(
+                "https://relay.example",
+                inner=httpx.MockTransport(lambda req, s=status: httpx.Response(s, text="denied")),
+            )
+            async with httpx.AsyncClient(transport=t, trust_env=False) as c:
+                await c.post("https://relay.example/v1/messages/count_tokens", json={"model": "claude-opus-5-6", "messages": []})
+                assert t.failed is True, status
+
+        t_msg = SafeTransport(
+            "https://relay.example",
+            inner=httpx.MockTransport(lambda req: httpx.Response(500, text="boom")),
+        )
+        async with httpx.AsyncClient(transport=t_msg, trust_env=False) as c:
+            await c.post("https://relay.example/v1/messages", json={"model": "claude-opus-5-6", "messages": []})
+            assert t_msg.failed is True
+
+    asyncio.run(run())
+
+
+def test_count_tokens_timeout_and_long_context_error_classification():
+    from relay_detector.core.models import ExecutionConfig, Mode
+    from relay_detector.protocols.anthropic.detectors.long_context import LongContextDetector as AnthLC
+    from relay_detector.protocols.openai.detectors.long_context import LongContextDetector as OaiLC
+
+    seen_timeouts = []
+
+    def ct_handler(req: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(req.extensions.get("timeout"))
+        return httpx.Response(200, json={"input_tokens": 1234})
+
+    async def run():
+        ct_client = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(ct_handler))
+        try:
+            await ct_client.count_tokens(model="claude-opus-5-6", messages=[], request_timeout_s=120.0)
+            assert seen_timeouts[0]["read"] == 120.0
+        finally:
+            await ct_client.aclose()
+
+        cfg = ExecutionConfig(mode=Mode.FULL, include_long_context=True)
+
+        # Operational errors (502, ReadTimeout) -> status == "error"
+        for mode_label, fn in (
+            ("502", lambda r: httpx.Response(502, text="bad gateway")),
+            ("timeout", lambda r: (_ for _ in ()).throw(httpx.ReadTimeout("timed out"))),
+        ):
+            anth = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(fn))
+            oai = OpenAIChatClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(fn))
+            try:
+                ad = AnthLC()
+                ad.config = cfg
+                ar = await ad.run(anth, "claude-opus-5-6")
+                assert ar.status == "error", (mode_label, ar)
+                assert ar.details["tiers_tested"][0]["status"] == "error"
+
+                od = OaiLC()
+                od.config = cfg
+                or_ = await od.run(oai, "gpt-6.3-astra")
+                assert or_.status == "error", (mode_label, or_)
+                assert or_.details["tiers_tested"][0]["status"] == "error"
+            finally:
+                await anth.aclose()
+                await oai.aclose()
+
+        # Genuine 413 / context-length 400 -> status == "fail"
+        for status_code, body_json in (
+            (413, {"error": {"message": "payload too large"}}),
+            (400, {"error": {"message": "maximum context length exceeded"}}),
+        ):
+            fn = lambda r, sc=status_code, bj=body_json: httpx.Response(sc, json=bj)
+            anth = AnthropicClient("https://example.com", "sk-test", transport=httpx.MockTransport(fn))
+            oai = OpenAIChatClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(fn))
+            try:
+                ad = AnthLC()
+                ad.config = cfg
+                ar = await ad.run(anth, "claude-opus-5-6")
+                assert ar.status == "fail", (status_code, ar)
+                assert ar.details["tiers_tested"][0]["status"] == "fail"
+
+                od = OaiLC()
+                od.config = cfg
+                or_ = await od.run(oai, "gpt-6.3-astra")
+                assert or_.status == "fail", (status_code, or_)
+                assert or_.details["tiers_tested"][0]["status"] == "fail"
+            finally:
+                await anth.aclose()
+                await oai.aclose()
+
+    asyncio.run(run())

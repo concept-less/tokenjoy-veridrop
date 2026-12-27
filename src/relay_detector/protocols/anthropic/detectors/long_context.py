@@ -18,6 +18,8 @@ import asyncio
 import re
 import time
 
+import httpx
+
 from ....core.long_context import (
     STANDARD_TIERS,
     assemble_haystack,
@@ -76,6 +78,30 @@ def _looks_rate_limited(err_msg: str) -> bool:
         return False
     lower = err_msg.lower()
     return any(m in lower for m in _RATE_LIMIT_MARKERS)
+
+
+_OPERATIONAL_ERROR_MARKERS = (
+    "credit balance",
+    "usage limits",
+    "insufficient_quota",
+    "billing",
+    "model_not_found",
+    "model not found",
+    "model_not_available",
+    "model not available",
+    "no available channel",
+    "无可用渠道",
+)
+
+
+def _looks_operational_error(exc: Exception, err_msg: str) -> bool:
+    status = getattr(exc, "status", None)
+    if status in (401, 402, 403) or (isinstance(status, int) and status >= 500):
+        return True
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
+        return True
+    lower = (err_msg or "").lower()
+    return any(m in lower for m in _OPERATIONAL_ERROR_MARKERS)
 
 
 def _requires_precise_count(target_tokens: int, ctx_limit: int) -> bool:
@@ -249,7 +275,7 @@ class LongContextDetector(ActiveDetector):
         )
 
     async def _precount_input_tokens(
-        self, client, model: str, prompt: str
+        self, client, model: str, prompt: str, *, timeout_s: float = 120.0
     ) -> int | None:
         """Ask Anthropic exactly how many input_tokens the request will be,
         without sending it.
@@ -263,6 +289,7 @@ class LongContextDetector(ActiveDetector):
             _req, resp, _h, _lat = await client.count_tokens(
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
+                request_timeout_s=timeout_s,
             )
         except Exception:  # noqa: BLE001 — best-effort verification only
             return None
@@ -306,11 +333,12 @@ class LongContextDetector(ActiveDetector):
         count_tokens_attempts = 0
         sizing_iterations = 0
         precounted: int | None = None
+        timeout = _tier_timeout_s(target_tokens)
 
         for attempt in range(MAX_TOKEN_COUNT_ATTEMPTS):
             count_tokens_attempts += 1
             precounted = await self._precount_input_tokens(
-                client, model, full_prompt
+                client, model, full_prompt, timeout_s=timeout
             )
             if precounted is None:
                 if count_required or sizing_iterations:
@@ -361,7 +389,6 @@ class LongContextDetector(ActiveDetector):
             full_prompt = haystack + question
 
         cost = estimate_cost_usd(target_tokens, model)
-        timeout = _tier_timeout_s(target_tokens)
         try:
             _req, resp, _h, _lat = await client.messages_create(
                 model=model,
@@ -414,7 +441,7 @@ class LongContextDetector(ActiveDetector):
                 "target_tokens": target_tokens,
                 "needles_total": len(needles),
                 "needles_found": 0,
-                "status": "fail",
+                "status": "error" if _looks_operational_error(e, err_msg) else "fail",
                 "error": err_msg[:1500],
                 "estimated_cost_usd": 0.0,
                 "input_tokens_reported": None,
@@ -463,10 +490,16 @@ def _aggregate(tier_results: list[dict]) -> tuple[float, str, str]:
     if not tier_results:
         return 0.0, "error", "未跑任何 tier"
 
-    inconclusive = {"skip", "rate_limited"}
+    inconclusive = {"skip", "rate_limited", "error"}
     probed = [t for t in tier_results if t["status"] not in inconclusive]
     rate_limited = [t for t in tier_results if t["status"] == "rate_limited"]
+    errors = [t for t in tier_results if t["status"] == "error"]
     skipped = [t for t in tier_results if t["status"] == "skip"]
+
+    if errors and not any(t["status"] == "fail" for t in probed):
+        return 0.0, "error", (
+            f"{errors[0]['target_tokens'] // 1000}k 档发生上游或传输异常（非截断），本次无法判断"
+        )
 
     if not probed:
         if rate_limited:
