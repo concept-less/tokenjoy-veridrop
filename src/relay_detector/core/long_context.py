@@ -89,26 +89,34 @@ def _chars_per_token(protocol: str | None) -> float:
 #                       (false positives on legitimate APIs)
 _MODEL_CONTEXT_LIMITS = {
     # OpenAI (per Azure model spec sheet, mirrors platform.openai.com)
-    "gpt-3.5-turbo":   16_385,
+    "gpt-3-5-turbo":   16_385,
     "gpt-4o-mini":    128_000,
     "gpt-4o":         128_000,
-    "gpt-4.1-mini":  1_047_576,
-    "gpt-4.1-nano":  1_047_576,
-    "gpt-4.1":       1_047_576,
+    "gpt-4-1-mini":  1_047_576,
+    "gpt-4-1-nano":  1_047_576,
+    "gpt-4-1":       1_047_576,
+    "gpt-5-4":        272_000,
+    "gpt-5-5":        272_000,
+    "gpt-5-6":        272_000,
     "gpt-5-nano":     272_000,   # 400k total / 272k input / 128k output
     "gpt-5-mini":     272_000,
     "gpt-5":          272_000,
+    "gpt-6":          272_000,
     "o1-mini":        128_000,
     "o1":             200_000,
     "o3-mini":        200_000,   # was 128k in pre-2025-04 snapshots
     "o3":             200_000,
+    "o4":             200_000,
     # Anthropic — 1M is now GA on Opus/Sonnet 4.6+ without beta header.
     # Opus 4.7's pricing is flat $5/M with no >200k tier surcharge.
     "claude-haiku-4-5":   200_000,
     "claude-sonnet-4-6": 1_000_000,
+    "claude-sonnet-5":   1_000_000,
     "claude-opus-4-8":   1_000_000,
     "claude-opus-4-7":   1_000_000,
     "claude-opus-4-6":   1_000_000,
+    "claude-opus-5":     1_000_000,
+    "claude-fable-5":    1_000_000,
     "claude-sonnet-4-5":  200_000,
     "claude-opus-4-5":    200_000,
     "claude-opus-4-1":    200_000,
@@ -117,14 +125,28 @@ _MODEL_CONTEXT_LIMITS = {
     # Gemini — every current Gemini model reports 1,048,576 input tokens.
     # 1.5 Pro historically also 1M (despite some marketing materials
     # claiming 2M for "select customers"; default API is 1M).
-    "gemini-3.1-pro":   1_048_576,
-    "gemini-3-flash":   1_048_576,
-    "gemini-3-pro":     1_048_576,
-    "gemini-2.5-flash": 1_048_576,
-    "gemini-2.5-pro":   1_048_576,
-    "gemini-1.5-flash": 1_048_576,
-    "gemini-1.5-pro":   1_048_576,
+    "gemini-4":                1_048_576,
+    "gemini-helium":           1_048_576,
+    "gemini-pro-orchestrator": 1_048_576,
+    "gemini-flash-worker":     1_048_576,
+    "gemini-3-1-pro":          1_048_576,
+    "gemini-3-flash":          1_048_576,
+    "gemini-3-pro":            1_048_576,
+    "gemini-2-5-flash":        1_048_576,
+    "gemini-2-5-pro":          1_048_576,
+    "gemini-1-5-flash":        1_048_576,
+    "gemini-1-5-pro":          1_048_576,
 }
+
+_MODEL_CONTEXT_REGEXES: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9]"), 1_000_000),
+    (re.compile(r"^gpt-[5-9]"), 272_000),
+    (re.compile(r"^gemini-"), 1_048_576),
+)
+
+
+def _normalize_model_id(model: str) -> str:
+    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
 
 
 def model_context_limit(model: str) -> int:
@@ -136,10 +158,14 @@ def model_context_limit(model: str) -> int:
     """
     if not model:
         return 128_000
-    if model in _MODEL_CONTEXT_LIMITS:
-        return _MODEL_CONTEXT_LIMITS[model]
+    norm = _normalize_model_id(model)
+    if norm in _MODEL_CONTEXT_LIMITS:
+        return _MODEL_CONTEXT_LIMITS[norm]
     for prefix, limit in _MODEL_CONTEXT_LIMITS.items():
-        if model.startswith(prefix):
+        if norm.startswith(prefix):
+            return limit
+    for pattern, limit in _MODEL_CONTEXT_REGEXES:
+        if pattern.match(norm):
             return limit
     return 128_000
 

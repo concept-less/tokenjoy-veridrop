@@ -563,3 +563,382 @@ def test_engine_mode_full_runs_pdf_and_behavioral_keeps_long_context_skipped():
         assert by_name["long_context"]["status"] == "skip"
 
     asyncio.run(run())
+
+
+def test_openai_protocol_templates_models_match_and_resp_bridge_id():
+    from relay_detector.protocols.openai.protocol_templates import (
+        _models_match as template_models_match,
+        validate_chat_completion,
+        validate_responses_api,
+    )
+
+    assert template_models_match("openai/gpt-6.3-astra", "gpt-6.3-astra") is True
+    assert template_models_match("openai/gpt-5.4_mini", "gpt-5-4-mini-2026-01") is True
+    assert template_models_match("gpt-5.5", "claude-opus-5-6") is False
+
+    def base_chat_payload(resp_id: str) -> dict:
+        return {
+            "id": resp_id,
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "gpt-6.3-astra",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "pong"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
+
+    # chatcmpl- official prefix passes cleanly.
+    ok = validate_chat_completion(base_chat_payload("chatcmpl-123"), request_model="openai/gpt-6.3-astra")
+    assert ok.passed is True
+    assert ok.score == 100.0
+    assert ok.issues == []
+
+    # resp_ bridge ID is minor (-5 pts), no critical veto.
+    bridge = validate_chat_completion(base_chat_payload("resp_abc123"), request_model="openai/gpt-6.3-astra")
+    assert bridge.passed is True
+    assert bridge.score == 95.0
+    assert len(bridge.issues) == 1
+    assert bridge.issues[0].severity == "minor"
+    assert bridge.issues[0].code == "id_prefix_responses_bridge"
+
+    # msg_, empty, and unknown prefixes stay critical (-35 pts + veto).
+    for bad_id in ("msg_123", "", "unknown_123", None):
+        bad = validate_chat_completion(base_chat_payload(bad_id), request_model="openai/gpt-6.3-astra")
+        assert bad.passed is False
+        assert bad.score == 65.0
+        assert any(i.severity == "critical" and i.code == "id_prefix_invalid" for i in bad.issues)
+
+    # Responses API validation still accepts resp_ with score 100 and rejects chatcmpl- as critical.
+    resp_ok = validate_responses_api(
+        {
+            "id": "resp_xyz",
+            "object": "response",
+            "created_at": 1700000000,
+            "status": "completed",
+            "model": "gpt-6.3-astra",
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        },
+        request_model="openai/gpt-6.3-astra",
+    )
+    assert resp_ok.passed is True and resp_ok.score == 100.0
+
+
+def test_openai_and_gemini_detector_token_budgets():
+    from relay_detector.protocols.openai.detectors import (
+        basic_request as oai_basic,
+        token_billing as oai_billing,
+    )
+    from relay_detector.protocols.gemini.detectors import token_usage as gem_usage
+
+    assert oai_basic.BasicRequestDetector.max_completion_tokens == 512
+    assert oai_billing.MAX_TOKENS == 256
+    assert oai_billing.COMPLETION_MAX_FOR_OK == 272
+    assert gem_usage.MAX_TOKENS == 512
+
+
+def test_openai_detector_request_budgets_on_wire():
+    from relay_detector.protocols.openai.detectors.model_consistency import ModelConsistencyDetector
+    from relay_detector.protocols.openai.detectors.function_calling import FunctionCallingDetector
+    from relay_detector.protocols.openai.detectors.structured_output import StructuredOutputDetector
+    from relay_detector.protocols.openai.detectors.integrity import IntegrityDetector
+    from relay_detector.core.models import ExecutionConfig, Mode
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if body.get("stream"):
+            chunk = {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "model": body["model"],
+                "choices": [{"index": 0, "delta": {"content": "veridrop stream check"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": body["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "veridrop stream check"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    async def run():
+        client = OpenAIChatClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            mc = ModelConsistencyDetector()
+            mc.config = ExecutionConfig(mode=Mode.QUICK)
+            await mc.run(client, "gpt-6.3-astra")
+            assert seen[-1]["max_completion_tokens"] == 256
+
+            await FunctionCallingDetector().run(client, "gpt-6.3-astra")
+            assert seen[-1]["max_completion_tokens"] == 512
+
+            await StructuredOutputDetector().run(client, "gpt-6.3-astra")
+            assert seen[-1]["max_completion_tokens"] == 512
+
+            seen.clear()
+            await IntegrityDetector().run(client, "gpt-6.3-astra")
+            assert all(b["max_completion_tokens"] == 256 for b in seen)
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_gemini_client_retries_once_without_temperature_on_400_create_and_stream():
+    from relay_detector.protocols.gemini.client import GeminiClient
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if "temperature" in payload:
+            return httpx.Response(400, json={"error": {"message": "temperature unsupported"}})
+        if payload.get("stream"):
+            sse = 'data: {"id":"chatcmpl-g1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        return httpx.Response(200, json={"id": "chatcmpl-g1", "model": payload["model"], "choices": []})
+
+    async def run():
+        client = GeminiClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            body, data, _h, _lat = await client.chat_completions_create(
+                model="aistudio/gemini-4.0-pro", max_completion_tokens=64, temperature=0, messages=[]
+            )
+            assert "temperature" not in body
+            assert data["id"] == "chatcmpl-g1"
+            assert len(seen) == 2 and "temperature" in seen[0] and "temperature" not in seen[1]
+
+            # Cached normalized model ID skips temperature on subsequent call.
+            await client.chat_completions_create(
+                model="gemini-4-0-pro", max_completion_tokens=64, temperature=0, messages=[]
+            )
+            assert len(seen) == 3 and "temperature" not in seen[2]
+
+            # Stream retry on a new model.
+            chunks = [ch async for ch, _ms in client.chat_completions_stream(
+                model="aistudio/gemini-4.1-flash", max_completion_tokens=64, temperature=0, messages=[]
+            )]
+            assert len(chunks) == 2
+            assert len(seen) == 5 and "temperature" in seen[3] and "temperature" not in seen[4]
+            assert "gemini-4-1-flash" in client._no_temp_models
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_gemini_detectors_budgets_reasoning_fallback_and_usage_close():
+    from relay_detector.protocols.gemini.client import GeminiClient
+    from relay_detector.protocols.gemini.detectors.basic_request import BasicRequestDetector
+    from relay_detector.protocols.gemini.detectors.model_info import ModelInfoDetector
+    from relay_detector.protocols.gemini.detectors.function_calling import FunctionCallingDetector
+    from relay_detector.protocols.gemini.detectors.structured_output import StructuredOutputDetector
+    from relay_detector.protocols.gemini.detectors.integrity import IntegrityDetector
+    from relay_detector.protocols.gemini.detectors.token_usage import _usage_close
+    from relay_detector.core.models import ExecutionConfig, Mode
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if body.get("stream"):
+            chunk = {
+                "id": "chatcmpl-g",
+                "object": "chat.completion.chunk",
+                "model": body["model"],
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json={
+            "id": "chatcmpl-g",
+            "object": "chat.completion",
+            "model": body["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 512,
+                "total_tokens": 522,
+                "completion_tokens_details": {"reasoning_tokens": 512},
+            },
+        })
+
+    async def run():
+        client = GeminiClient("https://example.com/v1", "sk-test", transport=httpx.MockTransport(handler))
+        try:
+            res = await BasicRequestDetector().run(client, "gemini-4-neon")
+            assert res.status == "pass"
+            assert res.score == 75.0
+            assert res.details["reasoning_budget_exhausted"] is True
+            assert seen[-1]["max_completion_tokens"] == 512
+
+            mi = ModelInfoDetector()
+            mi.config = ExecutionConfig(mode=Mode.QUICK)
+            await mi.run(client, "gemini-4-neon")
+            assert seen[-1]["max_completion_tokens"] == 256
+
+            await FunctionCallingDetector().run(client, "gemini-4-neon")
+            assert seen[-1]["max_completion_tokens"] == 512
+
+            await StructuredOutputDetector().run(client, "gemini-4-neon")
+            assert seen[-1]["max_completion_tokens"] == 1024
+
+            seen.clear()
+            await IntegrityDetector().run(client, "gemini-4-neon")
+            assert all(b["max_completion_tokens"] == 512 for b in seen)
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+    # prompt_tokens stays tight (<= 2); completion/total allow thinking variance.
+    assert _usage_close(
+        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+        {"prompt_tokens": 12, "completion_tokens": 35, "total_tokens": 47},
+    ) is True
+    assert _usage_close(
+        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+        {"prompt_tokens": 13, "completion_tokens": 20, "total_tokens": 33},
+    ) is False
+    assert _usage_close(
+        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+        {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110},
+    ) is False
+
+
+def test_long_context_limits_normalized_and_modern_models():
+    from relay_detector.core.long_context import model_context_limit
+
+    assert model_context_limit("anthropic/claude-opus-5-6") == 1_000_000
+    assert model_context_limit("claude-sonnet-5") == 1_000_000
+    assert model_context_limit("claude-fable-5.2") == 1_000_000
+    assert model_context_limit("claude-opus-7-1") == 1_000_000
+    assert model_context_limit("openai/gpt-5.4") == 272_000
+    assert model_context_limit("gpt-5_5") == 272_000
+    assert model_context_limit("gpt-5.6-sol") == 272_000
+    assert model_context_limit("gpt-6.3-astra") == 272_000
+    assert model_context_limit("gpt-7-turbo") == 272_000
+    assert model_context_limit("openai/o4-mini") == 200_000
+    assert model_context_limit("aistudio/gemini-4") == 1_048_576
+    assert model_context_limit("gemini-helium") == 1_048_576
+    assert model_context_limit("gemini-pro-orchestrator") == 1_048_576
+    assert model_context_limit("gemini-flash-worker") == 1_048_576
+    assert model_context_limit("gemini-5.0-ultra") == 1_048_576
+    assert model_context_limit("models/gemini-3.1-pro") == 1_048_576
+    assert model_context_limit("unknown-model-xyz") == 128_000
+
+
+def test_discovery_family_aliases_and_non_chat_filter():
+    from detector_worker.discovery import model_family
+
+    assert model_family("opus-4.6") == "anthropic"
+    assert model_family("sonnet-5") == "anthropic"
+    assert model_family("haiku-4-5") == "anthropic"
+    assert model_family("fable-5-2") == "anthropic"
+    assert model_family("anthropic.opus-5") == "anthropic"
+    assert model_family("gpt-image-2") is None
+    assert model_family("gpt-4o-audio-preview") is None
+    assert model_family("gpt-4o-realtime-preview") is None
+    assert model_family("gemini-2.5-flash-image") is None
+    assert model_family("gpt-embedding-3") is None
+    assert model_family("gpt-4o-transcribe") is None
+    assert model_family("gemini-2.5-pro-tts") is None
+    assert model_family("gpt-4o-mini-whisper") is None
+    assert model_family("gpt-moderation") is None
+    assert model_family("sora-2") is None
+    assert model_family("veo-3") is None
+    assert model_family("dall-e-3") is None
+    assert model_family("gpt-5-alpha-search") is None
+    assert model_family("gpt-6.3-astra") == "openai"
+
+
+def test_anthropic_protocol_valid_stop_reasons_and_engine_version():
+    from relay_detector.protocols.anthropic.detectors.protocol import VALID_STOP_REASONS, ProtocolDetector
+    from detector_worker.engine import ENGINE_VERSION
+
+    assert "pause_turn" in VALID_STOP_REASONS
+    assert "refusal" in VALID_STOP_REASONS
+    assert ENGINE_VERSION == "veridrop-755ec2c8405015a22e3cf03693fb753528e2d382-tokenjoy.6"
+
+    det = ProtocolDetector()
+    for sr in ("pause_turn", "refusal"):
+        det.observe(
+            {},
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": sr,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+            httpx.Headers(),
+            10,
+        )
+    res = det.finalize()
+    assert res.status == "pass"
+    assert res.score == 100.0
+
+
+def test_model_pattern_accepts_brackets_and_cjk_rejects_angles_and_keeps_cursor_strict():
+    import pytest
+    from pydantic import ValidationError
+    from detector_worker.app import Submission
+    from detector_worker.discovery import CURSOR_PATTERN, MODEL_PATTERN
+
+    for good in (
+        "claude-sonnet-4-6[1m]",
+        "gemini-4-neon-按次",
+        "anthropic/claude-opus-5-6",
+        "a",
+        "gpt-5.4 (preview)",
+    ):
+        assert MODEL_PATTERN.fullmatch(good) is not None, good
+        sub = Submission(
+            id="job-1",
+            protocol="openai",
+            base_url="https://relay.example",
+            api_key="sk-test",
+            model=good,
+        )
+        assert sub.model == good
+
+    for bad in (
+        "",
+        "gpt-unsafe<script>",
+        "gpt-bad>out",
+        " leading",
+        "trailing ",
+        "gpt-hi\nthere",
+        "gpt-tab\there",
+        "a" * 129,
+    ):
+        assert MODEL_PATTERN.fullmatch(bad) is None, repr(bad)
+        with pytest.raises(ValidationError):
+            Submission(
+                id="job-1",
+                protocol="openai",
+                base_url="https://relay.example",
+                api_key="sk-test",
+                model=bad,
+            )
+
+    assert CURSOR_PATTERN.fullmatch("gemini-19") is not None
+    assert CURSOR_PATTERN.fullmatch("models/gemini-2.5-pro") is not None
+    assert CURSOR_PATTERN.fullmatch("claude-sonnet-4-6[1m]") is None
+    assert CURSOR_PATTERN.fullmatch("gemini-4-neon-按次") is None
+    assert CURSOR_PATTERN.fullmatch("bad?x=1") is None

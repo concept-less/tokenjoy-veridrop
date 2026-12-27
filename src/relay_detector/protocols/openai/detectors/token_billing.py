@@ -30,14 +30,14 @@ SHORT_PROMPT = "Reply with exactly: ok"
 LONG_EXTRA_WORD = " apple"
 LONG_EXTRA_REPEATS = 80
 LONG_PROMPT = SHORT_PROMPT + "\n\nReference text:" + (LONG_EXTRA_WORD * LONG_EXTRA_REPEATS)
-MAX_TOKENS = 8
+MAX_TOKENS = 256
 
 # The added text is intentionally simple English where modern OpenAI tokenizers
 # are close to one token per repeated word. Keep a generous window so we flag
 # clear accounting problems rather than harmless tokenizer/version drift.
 DELTA_MIN = 45
 DELTA_MAX = 130
-COMPLETION_MAX_FOR_OK = 12
+COMPLETION_MAX_FOR_OK = MAX_TOKENS + 16
 REFERENCE_VERSION = 1
 REFERENCE_ROUNDS = 3
 

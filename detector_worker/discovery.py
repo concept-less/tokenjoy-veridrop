@@ -7,11 +7,16 @@ import httpx
 
 from .security import SafeTransport, UnsafeTarget, validate_url
 
-MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}\Z')
+MODEL_PATTERN = re.compile(r'[^\x00-\x1f\x7f\s<>](?:[^\x00-\x1f\x7f<>]{0,126}[^\x00-\x1f\x7f\s<>])?\Z')
+CURSOR_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}\Z')
 FAMILY_PATTERNS = (
-    ('anthropic', re.compile(r'(?:anthropic\.)?claude(?:[-.:]|$)', re.I)),
+    ('anthropic', re.compile(r'(?:anthropic\.)?(?:claude|opus|sonnet|haiku|fable)(?:[-.:]|$)', re.I)),
     ('openai', re.compile(r'(?:gpt|chatgpt|codex)(?:[-.]|$)|o[134](?:[-.]|$)', re.I)),
     ('gemini', re.compile(r'gemini(?:[-.]|$)', re.I)),
+)
+_NON_CHAT_MODEL_RE = re.compile(
+    r'(?:^|[-._:/])(?:image|imagen|audio|realtime|transcribe|tts|whisper|embedding|embed|moderation|rerank|video|sora|veo|dall-e|alpha-search)(?:$|[-._:/0-9])',
+    re.I,
 )
 
 
@@ -34,6 +39,8 @@ def validate_credentials(base_url, key):
 
 
 def model_family(ident):
+    if _NON_CHAT_MODEL_RE.search(ident):
+        return None
     leaf = ident.rsplit('/', 1)[-1]
     for family, pattern in FAMILY_PATTERNS:
         if pattern.match(leaf):
@@ -115,7 +122,7 @@ class ModelCatalog:
                 if not payload.get('has_more', False):
                     return models
                 cursor = payload.get('last_id')
-                if (not rows or not isinstance(cursor, str) or not MODEL_PATTERN.fullmatch(cursor) or
+                if (not rows or not isinstance(cursor, str) or not CURSOR_PATTERN.fullmatch(cursor) or
                         key.casefold() in cursor.casefold() or cursor in cursors or rows[-1].get('id') != cursor):
                     raise CatalogError()
                 cursors.add(cursor)

@@ -20,13 +20,12 @@ class StructuredOutputDetector(ActiveDetector):
 
     async def run(self, client, model: str) -> DetectorResult:
         try:
-            # 384 leaves enough room for both reasoning_tokens (Gemini 3 burns
-            # 100-150 of these on schema-conditioned prompts) and the JSON
-            # output itself. With 128 we'd see truncated content and a false
-            # negative on relays that DO honor response_format.
+            # 1024 leaves enough room for both reasoning_tokens (Gemini 3/4
+            # thinking models burn 100-500+ on schema-conditioned prompts) and
+            # the JSON output itself.
             _req, resp, _h, _lat = await client.chat_completions_create(
                 model=model,
-                max_completion_tokens=384,
+                max_completion_tokens=1024,
                 temperature=0,
                 messages=[
                     {

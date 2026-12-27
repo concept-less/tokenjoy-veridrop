@@ -50,6 +50,23 @@ def normalize_gemini_base_url(base_url: str) -> str:
     return normalized
 
 
+def _normalize_gemini_model_id(model_id: str) -> str:
+    """Strip channel prefixes and canonicalize separators for Gemini IDs."""
+    leaf = model_id.rsplit("/", 1)[-1]
+    return leaf.lower().replace(".", "-").replace("_", "-")
+
+
+def _sanitize_body(
+    body: dict[str, Any], no_temp_models: set[str] | None = None
+) -> dict[str, Any]:
+    body = dict(body)
+    model = body.get("model")
+    if isinstance(model, str) and no_temp_models:
+        if _normalize_gemini_model_id(model) in no_temp_models:
+            body.pop("temperature", None)
+    return body
+
+
 class GeminiAPIError(Exception):
     def __init__(self, status: int, body: str, headers: httpx.Headers | None = None):
         self.status = status
@@ -71,6 +88,7 @@ class GeminiClient:
     ):
         self.base_url = normalize_gemini_base_url(base_url)
         self.api_key = api_key or ""
+        self._no_temp_models: set[str] = set()
         headers = {
             "authorization": f"Bearer {self.api_key}",
             "content-type": "application/json",
@@ -99,8 +117,19 @@ class GeminiClient:
         self, **body: Any
     ) -> tuple[dict[str, Any], dict[str, Any], httpx.Headers, int]:
         body.pop("stream", None)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         resp = await self._client.post("/chat/completions", json=body)
+        if resp.status_code == 400 and "temperature" in body:
+            retry_body = dict(body)
+            retry_body.pop("temperature", None)
+            retry_resp = await self._client.post("/chat/completions", json=retry_body)
+            if retry_resp.status_code < 400:
+                model = body.get("model")
+                if isinstance(model, str):
+                    self._no_temp_models.add(_normalize_gemini_model_id(model))
+                body = retry_body
+                resp = retry_resp
         latency_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code >= 400:
             raise GeminiAPIError(resp.status_code, resp.text, resp.headers)
@@ -110,11 +139,28 @@ class GeminiClient:
         self, **body: Any
     ) -> AsyncIterator[tuple[dict[str, Any], int]]:
         body["stream"] = True
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         async with self._client.stream("POST", "/chat/completions", json=body) as resp:
-            if resp.status_code >= 400:
+            if resp.status_code == 400 and "temperature" in body:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise GeminiAPIError(resp.status_code, err_body, resp.headers)
+                err_headers = resp.headers
+            else:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise GeminiAPIError(resp.status_code, err_body, resp.headers)
+                async for chunk in _parse_openai_sse(resp.aiter_lines()):
+                    elapsed = int((time.perf_counter() - start) * 1000)
+                    yield chunk, elapsed
+                return
+        retry_body = dict(body)
+        retry_body.pop("temperature", None)
+        async with self._client.stream("POST", "/chat/completions", json=retry_body) as resp:
+            if resp.status_code >= 400:
+                raise GeminiAPIError(400, err_body, err_headers)
+            model = body.get("model")
+            if isinstance(model, str):
+                self._no_temp_models.add(_normalize_gemini_model_id(model))
             async for chunk in _parse_openai_sse(resp.aiter_lines()):
                 elapsed = int((time.perf_counter() - start) * 1000)
                 yield chunk, elapsed

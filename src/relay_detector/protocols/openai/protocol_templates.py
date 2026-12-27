@@ -231,7 +231,7 @@ def validate_chat_completion(
     t = CHAT_COMPLETIONS_TEMPLATE
 
     _check_top_level(payload, t, issues)
-    _check_id(payload.get("id"), t.id_prefix, "$.id", issues)
+    _check_chat_id(payload.get("id"), t.id_prefix, "$.id", issues)
     _check_eq(payload.get("object"), t.response_object, "$.object", issues)
     _check_nonneg_int(payload.get("created"), "$.created", issues)
     _check_model(payload.get("model"), request_model, "$.model", issues)
@@ -326,6 +326,29 @@ def _check_id(
                 actual=value,
             )
         )
+
+
+def _check_chat_id(
+    value: Any,
+    prefix: str,
+    path: str,
+    issues: list[ProtocolIssue],
+) -> None:
+    if isinstance(value, str) and value.startswith(prefix):
+        return
+    if isinstance(value, str) and value.startswith("resp_"):
+        issues.append(
+            ProtocolIssue(
+                "minor",
+                "id_prefix_responses_bridge",
+                path,
+                "Chat Completions ID uses the 'resp_' prefix (Responses->Chat bridge)",
+                expected=f"{prefix}*",
+                actual=value,
+            )
+        )
+        return
+    _check_id(value, prefix, path, issues)
 
 
 def _check_eq(
@@ -926,9 +949,11 @@ def _check_json_object_string(
 
 
 def _models_match(request_model: str, response_model: str) -> bool:
-    return response_model.startswith(request_model) or request_model.startswith(
-        response_model
-    )
+    if not request_model or not response_model:
+        return False
+    a = request_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    b = response_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    return a == b or a.startswith(b) or b.startswith(a)
 
 
 def _score(issues: list[ProtocolIssue]) -> float:

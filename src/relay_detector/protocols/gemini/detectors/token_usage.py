@@ -27,10 +27,8 @@ SHORT_PROMPT = "Reply with exactly: ok"
 LONG_EXTRA_WORD = " apple"
 LONG_EXTRA_REPEATS = 80
 LONG_PROMPT = SHORT_PROMPT + "\n\nReference text:" + (LONG_EXTRA_WORD * LONG_EXTRA_REPEATS)
-# 128 leaves room for reasoning tokens. Gemini 3 series defaults to thinking-on
-# and burns 30–60 reasoning tokens before any text is emitted; with 8 we'd get
-# finish_reason=length on every probe and could not measure usage at all.
-MAX_TOKENS = 128
+# 512 leaves room for reasoning tokens on Gemini 3/4 thinking models.
+MAX_TOKENS = 512
 
 # Wide range to absorb Gemini's tokenizer changes between model versions.
 DELTA_MIN = 45
@@ -190,13 +188,18 @@ def _completion_sane(u: dict[str, Any]) -> bool:
 def _usage_close(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if not left or not right:
         return False
-    matched = 0
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    lp = int_value(left.get("prompt_tokens"))
+    rp = int_value(right.get("prompt_tokens"))
+    if lp is None or rp is None or abs(lp - rp) > 2:
+        return False
+    for key in ("completion_tokens", "total_tokens"):
         lv = int_value(left.get(key))
         rv = int_value(right.get(key))
-        if lv is not None and rv is not None and abs(lv - rv) <= 2:
-            matched += 1
-    return matched >= 2
+        if lv is None or rv is None:
+            return False
+        if abs(lv - rv) > max(4, int(max(lv, rv, 1) * 0.5)):
+            return False
+    return True
 
 
 async def _collect_stream_usage(client, body: dict[str, Any]) -> dict[str, Any]:

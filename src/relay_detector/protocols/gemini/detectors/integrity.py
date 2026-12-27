@@ -31,7 +31,7 @@ class IntegrityDetector(ActiveDetector):
         try:
             _req, non_stream, _h, _lat = await client.chat_completions_create(
                 model=model,
-                max_completion_tokens=128,
+                max_completion_tokens=512,
                 temperature=0,
                 messages=[{"role": "user", "content": PROMPT}],
             )
@@ -39,7 +39,7 @@ class IntegrityDetector(ActiveDetector):
                 client,
                 {
                     "model": model,
-                    "max_completion_tokens": 128,
+                    "max_completion_tokens": 512,
                     "temperature": 0,
                     "messages": [{"role": "user", "content": PROMPT}],
                     "stream_options": {"include_usage": True},

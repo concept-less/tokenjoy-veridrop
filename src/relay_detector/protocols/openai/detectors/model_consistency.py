@@ -22,7 +22,7 @@ class ModelConsistencyDetector(ActiveDetector):
             for _ in range(runs):
                 _req, resp, _h, _lat = await client.chat_completions_create(
                     model=model,
-                    max_completion_tokens=60,
+                    max_completion_tokens=256,
                     temperature=0,
                     messages=[
                         {

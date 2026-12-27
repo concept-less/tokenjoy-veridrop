@@ -28,7 +28,7 @@ class Submission(BaseModel):
     protocol: Literal['anthropic', 'openai', 'gemini']
     base_url: str = Field(max_length=2048)
     api_key: SecretStr
-    model: str = Field(min_length=1, max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$')
+    model: str = Field(min_length=1, max_length=128, pattern=r'^[^\x00-\x1f\x7f\s<>](?:[^\x00-\x1f\x7f<>]{0,126}[^\x00-\x1f\x7f\s<>])?$')
     long_context: bool = False
 
 

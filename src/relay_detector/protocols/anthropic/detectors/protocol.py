@@ -15,7 +15,15 @@ from ....core.models import DetectorResult
 from .base import PassiveDetector
 
 
-VALID_STOP_REASONS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", None}
+VALID_STOP_REASONS = {
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "pause_turn",
+    "refusal",
+    None,
+}
 VALID_CONTENT_BLOCK_TYPES = {
     "text",
     "tool_use",
