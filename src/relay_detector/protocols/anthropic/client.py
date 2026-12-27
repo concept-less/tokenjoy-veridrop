@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -38,18 +39,34 @@ MAX_RETRIES = 0
 PARAM_DEPRECATIONS: dict[str, tuple[str, ...]] = {
     "claude-opus-4-7": ("temperature",),
     "claude-opus-4-8": ("temperature",),
+    "claude-opus-4-9": ("temperature",),
+    "claude-opus-5": ("temperature",),
+    "claude-sonnet-5": ("temperature",),
+    "claude-fable-5": ("temperature",),
 }
+_NEXT_GEN_NO_TEMP_RE = re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9](?:[-]|$)")
 
 
-def _sanitize_body(body: dict[str, Any]) -> dict[str, Any]:
-    """Strip body fields the target model is known to reject. Tolerates the
-    common dot-vs-hyphen typo (e.g. user types `claude-opus-4.7`) by
-    normalizing both sides before the prefix check — without this, Opus 4.7
-    requests with the dotted form leak `temperature` and trip HTTP 400."""
+def _normalize_model_leaf(model: str) -> str:
+    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+
+
+def _sanitize_body(
+    body: dict[str, Any], no_temp_models: set[str] | None = None
+) -> dict[str, Any]:
+    """Strip body fields the target model is known to reject. Strips channel
+    prefixes (`anthropic/`, `cuosor/`, etc.) and normalizes separators so
+    variants like `anthropic/claude-opus-5-6` and `claude-opus-4.7` never leak
+    deprecated `temperature` and trip HTTP 400."""
+    body = dict(body)
     model = body.get("model")
     if not isinstance(model, str):
         return body
-    normalized_model = model.replace(".", "-").replace("_", "-")
+    normalized_model = _normalize_model_leaf(model)
+    if no_temp_models and normalized_model in no_temp_models:
+        body.pop("temperature", None)
+    if _NEXT_GEN_NO_TEMP_RE.match(normalized_model):
+        body.pop("temperature", None)
     for prefix, deprecated in PARAM_DEPRECATIONS.items():
         if normalized_model.startswith(prefix):
             for k in deprecated:
@@ -94,6 +111,7 @@ class AnthropicClient:
     ):
         self.base_url = _normalize_base_url(base_url)
         self.api_key = api_key
+        self._no_temp_models: set[str] = set()
         headers = {
             "x-api-key": api_key,
             "anthropic-version": anthropic_version,
@@ -133,12 +151,24 @@ class AnthropicClient:
         """
         body.pop("stream", None)
         timeout = body.pop("request_timeout_s", None)
-        body = _sanitize_body(body)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         kwargs: dict[str, Any] = {"json": body}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         resp = await self._client.post("/v1/messages", **kwargs)
+        if resp.status_code == 400 and "temperature" in body:
+            retry_body = dict(body)
+            retry_body.pop("temperature", None)
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["json"] = retry_body
+            retry_resp = await self._client.post("/v1/messages", **retry_kwargs)
+            if retry_resp.status_code < 400:
+                model = body.get("model")
+                if isinstance(model, str):
+                    self._no_temp_models.add(_normalize_model_leaf(model))
+                body = retry_body
+                resp = retry_resp
         latency_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code >= 400:
             raise AnthropicAPIError(resp.status_code, resp.text, resp.headers)
@@ -180,12 +210,30 @@ class AnthropicClient:
         observers with the streamed request's headers (anthropic-request-id etc).
         """
         body["stream"] = True
-        body = _sanitize_body(body)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         async with self._client.stream("POST", "/v1/messages", json=body) as resp:
-            if resp.status_code >= 400:
+            if resp.status_code == 400 and "temperature" in body:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise AnthropicAPIError(resp.status_code, err_body, resp.headers)
+                err_headers = resp.headers
+            else:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise AnthropicAPIError(resp.status_code, err_body, resp.headers)
+                if on_headers is not None:
+                    on_headers(resp.headers)
+                async for event in _parse_sse(resp.aiter_lines()):
+                    elapsed = int((time.perf_counter() - start) * 1000)
+                    yield event, elapsed
+                return
+        retry_body = dict(body)
+        retry_body.pop("temperature", None)
+        async with self._client.stream("POST", "/v1/messages", json=retry_body) as resp:
+            if resp.status_code >= 400:
+                raise AnthropicAPIError(400, err_body, err_headers)
+            model = body.get("model")
+            if isinstance(model, str):
+                self._no_temp_models.add(_normalize_model_leaf(model))
             if on_headers is not None:
                 on_headers(resp.headers)
             async for event in _parse_sse(resp.aiter_lines()):

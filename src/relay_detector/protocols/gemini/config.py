@@ -55,13 +55,13 @@ def models_match(request_model: str, response_model: str) -> bool:
     Relays return the model id in `response.model` in several shapes:
     - bare alias: `gemini-2.5-flash`
     - dated snapshot: `gemini-2.5-flash-001`, `gemini-2.5-flash-09-2025`
-    - prefixed: `models/gemini-2.5-flash` (some relays echo Google's native form)
+    - prefixed: `models/gemini-2.5-flash`, `aistudio/gemini-4-neon`
 
     We accept any of these as long as one is a prefix of the other after
-    stripping the `models/` prefix.
+    stripping any leading `<prefix>/`.
     """
     if not request_model or not response_model:
         return False
-    a = request_model.removeprefix("models/").replace(".", "-").replace("_", "-")
-    b = response_model.removeprefix("models/").replace(".", "-").replace("_", "-")
+    a = request_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    b = response_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
     return a == b or a.startswith(b) or b.startswith(a)

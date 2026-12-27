@@ -112,11 +112,16 @@ class KnowledgeDetector(ActiveDetector):
         )
 
 
+def _norm_model(model: str) -> str:
+    return model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+
+
 def _applies(q: dict, model: str) -> bool:
     allowlist = q.get("applicable_models")
     if not allowlist:
         return True
-    return any(model.startswith(m) or m.startswith(model) for m in allowlist)
+    nm = _norm_model(model)
+    return any(nm.startswith(_norm_model(m)) or _norm_model(m).startswith(nm) for m in allowlist)
 
 
 def _build_combined_prompt(coverage: list[dict]) -> str:
@@ -157,8 +162,10 @@ def _grade(answer: str, q: dict, model: str) -> bool:
         return False
     expected_by_model = q.get("expected_by_model") or {}
     expected = None
+    nm = _norm_model(model)
     for m_key, kws in expected_by_model.items():
-        if model.startswith(m_key) or m_key.startswith(model):
+        nk = _norm_model(m_key)
+        if nm.startswith(nk) or nk.startswith(nm):
             expected = [k.lower() for k in kws]
             break
     if expected is None:

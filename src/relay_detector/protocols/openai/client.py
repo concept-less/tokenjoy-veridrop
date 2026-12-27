@@ -37,8 +37,13 @@ MAX_RETRIES = 0
 #   - https://github.com/mem0ai/mem0/issues/4738 (gpt-5.4-mini accepts temp)
 #   - https://github.com/BerriAI/litellm/issues/27351 (gpt-5.1 reasoning_effort=none accepts temp)
 _TEMPERATURE_REJECTING_FAMILIES = (
-    "gpt-5.5",  # 5.5 / 5.5-pro / 5.5-2026-04-23 (no -mini/-nano variant exists yet)
     "gpt-5.4",  # 5.4 / 5.4-pro — but NOT 5.4-mini / 5.4-nano
+    "gpt-5.5",  # 5.5 / 5.5-pro / 5.5-2026-04-23
+    "gpt-5.6",  # 5.6 / sol / luna / terra
+    "gpt-6",    # 6 / 6.1 / 6.2 / 6.3 astra / sol / luna / terra
+    "o1",
+    "o3",
+    "o4",
 )
 _TEMPERATURE_OK_SUB_VARIANTS = ("-mini", "-nano")
 
@@ -51,10 +56,10 @@ def normalize_openai_base_url(base_url: str) -> str:
 
 
 def _normalize_openai_model_id(model_id: str) -> str:
-    """Same dot/underscore→hyphen canonicalization used by models_match in
-    config.py, so users typing `gpt-5_4` or `gpt-5-4` map to the same
-    family bucket as `gpt-5.4`."""
-    return model_id.replace(".", "-").replace("_", "-")
+    """Strip channel prefixes and canonicalize separators (`openai/gpt-6.3-astra`
+    and `gpt-5_4` map to the same family bucket as `gpt-6.3-astra` / `gpt-5.4`)."""
+    leaf = model_id.rsplit("/", 1)[-1]
+    return leaf.lower().replace(".", "-").replace("_", "-")
 
 
 def _rejects_temperature(model_id: str) -> bool:
@@ -64,16 +69,21 @@ def _rejects_temperature(model_id: str) -> bool:
         if not normalized.startswith(nf):
             continue
         tail = normalized[len(nf):]
-        if any(tail.startswith(suf) for suf in _TEMPERATURE_OK_SUB_VARIANTS):
+        if nf == "gpt-5-4" and any(tail.startswith(suf) for suf in _TEMPERATURE_OK_SUB_VARIANTS):
             return False
         return True
     return False
 
 
-def _sanitize_body(body: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_body(
+    body: dict[str, Any], no_temp_models: set[str] | None = None
+) -> dict[str, Any]:
+    body = dict(body)
     model = body.get("model")
-    if isinstance(model, str) and _rejects_temperature(model):
-        body.pop("temperature", None)
+    if isinstance(model, str):
+        norm = _normalize_openai_model_id(model)
+        if _rejects_temperature(model) or (no_temp_models and norm in no_temp_models):
+            body.pop("temperature", None)
     return body
 
 
@@ -98,6 +108,7 @@ class OpenAIChatClient:
     ):
         self.base_url = normalize_openai_base_url(base_url)
         self.api_key = api_key or ""
+        self._no_temp_models: set[str] = set()
         headers = {
             "authorization": f"Bearer {self.api_key}",
             "content-type": "application/json",
@@ -126,9 +137,19 @@ class OpenAIChatClient:
         self, **body: Any
     ) -> tuple[dict[str, Any], dict[str, Any], httpx.Headers, int]:
         body.pop("stream", None)
-        body = _sanitize_body(body)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         resp = await self._client.post("/responses", json=body)
+        if resp.status_code == 400 and "temperature" in body:
+            retry_body = dict(body)
+            retry_body.pop("temperature", None)
+            retry_resp = await self._client.post("/responses", json=retry_body)
+            if retry_resp.status_code < 400:
+                model = body.get("model")
+                if isinstance(model, str):
+                    self._no_temp_models.add(_normalize_openai_model_id(model))
+                body = retry_body
+                resp = retry_resp
         latency_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code >= 400:
             raise OpenAIAPIError(resp.status_code, resp.text, resp.headers)
@@ -143,12 +164,24 @@ class OpenAIChatClient:
         # don't get killed by the 30s default. Pop before _sanitize_body
         # so it never reaches the OpenAI API as a JSON field.
         timeout = body.pop("request_timeout_s", None)
-        body = _sanitize_body(body)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         kwargs: dict[str, Any] = {"json": body}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         resp = await self._client.post("/chat/completions", **kwargs)
+        if resp.status_code == 400 and "temperature" in body:
+            retry_body = dict(body)
+            retry_body.pop("temperature", None)
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["json"] = retry_body
+            retry_resp = await self._client.post("/chat/completions", **retry_kwargs)
+            if retry_resp.status_code < 400:
+                model = body.get("model")
+                if isinstance(model, str):
+                    self._no_temp_models.add(_normalize_openai_model_id(model))
+                body = retry_body
+                resp = retry_resp
         latency_ms = int((time.perf_counter() - start) * 1000)
         if resp.status_code >= 400:
             raise OpenAIAPIError(resp.status_code, resp.text, resp.headers)
@@ -158,12 +191,28 @@ class OpenAIChatClient:
         self, **body: Any
     ) -> AsyncIterator[tuple[dict[str, Any], int]]:
         body["stream"] = True
-        body = _sanitize_body(body)
+        body = _sanitize_body(body, self._no_temp_models)
         start = time.perf_counter()
         async with self._client.stream("POST", "/chat/completions", json=body) as resp:
-            if resp.status_code >= 400:
+            if resp.status_code == 400 and "temperature" in body:
                 err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise OpenAIAPIError(resp.status_code, err_body, resp.headers)
+                err_headers = resp.headers
+            else:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise OpenAIAPIError(resp.status_code, err_body, resp.headers)
+                async for chunk in _parse_openai_sse(resp.aiter_lines()):
+                    elapsed = int((time.perf_counter() - start) * 1000)
+                    yield chunk, elapsed
+                return
+        retry_body = dict(body)
+        retry_body.pop("temperature", None)
+        async with self._client.stream("POST", "/chat/completions", json=retry_body) as resp:
+            if resp.status_code >= 400:
+                raise OpenAIAPIError(400, err_body, err_headers)
+            model = body.get("model")
+            if isinstance(model, str):
+                self._no_temp_models.add(_normalize_openai_model_id(model))
             async for chunk in _parse_openai_sse(resp.aiter_lines()):
                 elapsed = int((time.perf_counter() - start) * 1000)
                 yield chunk, elapsed

@@ -8,7 +8,15 @@ between `e87ed92ae37250f87a6503b321c0bc7109618008` and
 (`README.md`, `SECURITY.md`, `reports/2026-11.md`, `reports/2026-12.md`); there
 are no `src/relay_detector` or detector-name changes in the public upstream
 repository. Newer hosted-service probes (such as GPT-6.3 Astra mentioned in the
-2026-12 report) are not published in `canarybyte/veridrop`. Copyright and
+2026-12 report) are not published in `canarybyte/veridrop`.
+
+TokenJoy `.3` compatibility fixes (2026-12-27): strips provider/channel prefixes
+(`anthropic/`, `cuosor/`, `openai/`, `aistudio/`) in model lookup, `models_match`,
+knowledge matching, thinking effort selection, and temperature stripping; adds
+Claude 5.x (`claude-opus-5-6`, `claude-sonnet-5-6`, etc.) and forward-compatible
+adaptive-thinking metadata plus OpenAI `gpt-5.6`/`gpt-6`/`o1`/`o3`/`o4`
+temperature stripping; adds a single retry without `temperature` on HTTP 400 in
+both Anthropic and OpenAI clients (caching the model for the run). Copyright and
 AGPL-3.0-or-later terms are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Adaptation origin: https://github.com/Alaiked/tokenjoy-veridrop

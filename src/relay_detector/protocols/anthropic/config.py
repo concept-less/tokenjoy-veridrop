@@ -5,9 +5,12 @@ Cross-references DESIGN.md §2 (weights), §6.1 (mode mapping), Appendix B (mode
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ...core.models import Mode
+
+_NEXT_GEN_CLAUDE_RE = re.compile(r"^claude-(?:opus|sonnet|fable)-[5-9](?:[-]|$)")
 
 
 # --- Weights (DESIGN.md §2) -----------------------------------------------
@@ -72,6 +75,76 @@ class ModelInfo:
 
 
 MODELS: dict[str, ModelInfo] = {
+    "claude-opus-5-6": ModelInfo(
+        alias="claude-opus-5-6",
+        aliases=("claude-opus-5-6",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-opus-5-5": ModelInfo(
+        alias="claude-opus-5-5",
+        aliases=("claude-opus-5-5",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-opus-5": ModelInfo(
+        alias="claude-opus-5",
+        aliases=("claude-opus-5",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-sonnet-5-6": ModelInfo(
+        alias="claude-sonnet-5-6",
+        aliases=("claude-sonnet-5-6",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-sonnet-5-5": ModelInfo(
+        alias="claude-sonnet-5-5",
+        aliases=("claude-sonnet-5-5",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-sonnet-5": ModelInfo(
+        alias="claude-sonnet-5",
+        aliases=("claude-sonnet-5",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
+    "claude-fable-5-2": ModelInfo(
+        alias="claude-fable-5-2",
+        aliases=("claude-fable-5-2",),
+        context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        pdf_page_max=600,
+        supports_extended_thinking=False,
+        supports_adaptive_thinking=True,
+        new_tokenizer=True,
+    ),
     "claude-opus-4-8": ModelInfo(
         alias="claude-opus-4-8",
         aliases=("claude-opus-4-8",),
@@ -153,20 +226,20 @@ MODELS: dict[str, ModelInfo] = {
 
 
 def _normalize_model_id(model_id: str) -> str:
-    """Canonicalize model ID separators so users typing `claude-sonnet-4.5`
-    match the official `claude-sonnet-4-5` form. Without this the strict
-    prefix match silently rejects the dotted form, causing thinking_signature
-    and consistency to misfire on the most important Claude detector.
+    """Canonicalize model ID separators and strip provider/channel prefixes
+    (e.g. `anthropic/claude-opus-5-6` -> `claude-opus-5-6`,
+    `claude-sonnet-4.5` -> `claude-sonnet-4-5`).
     """
-    return model_id.replace(".", "-").replace("_", "-")
+    leaf = model_id.rsplit("/", 1)[-1]
+    return leaf.lower().replace(".", "-").replace("_", "-")
 
 
 def lookup_model(model_id: str) -> ModelInfo | None:
     """Match the user-supplied model ID against known aliases (double-prefix).
 
-    Accepts both alias (`claude-opus-4-7`) and snapshot
-    (`claude-haiku-4-5-20251001`) forms, and tolerates dot-vs-hyphen
-    variants (`claude-sonnet-4.5` ≡ `claude-sonnet-4-5`).
+    Accepts prefixed relay IDs (`anthropic/claude-opus-5-6`), alias
+    (`claude-opus-4-7`), snapshot (`claude-haiku-4-5-20251001`), and
+    dot-vs-hyphen variants (`claude-sonnet-4.5` ≡ `claude-sonnet-4-5`).
     """
     nid = _normalize_model_id(model_id)
     for info in MODELS.values():
@@ -174,6 +247,17 @@ def lookup_model(model_id: str) -> ModelInfo | None:
             nalias = _normalize_model_id(alias)
             if nid.startswith(nalias) or nalias.startswith(nid):
                 return info
+    if _NEXT_GEN_CLAUDE_RE.match(nid):
+        return ModelInfo(
+            alias=nid,
+            aliases=(nid,),
+            context_tokens=1_000_000,
+            max_output_tokens=128_000,
+            pdf_page_max=600,
+            supports_extended_thinking=False,
+            supports_adaptive_thinking=True,
+            new_tokenizer=True,
+        )
     return None
 
 

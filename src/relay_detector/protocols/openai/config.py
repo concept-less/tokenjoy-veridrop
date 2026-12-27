@@ -53,10 +53,11 @@ OPENAI_MODEL_CHOICES = [
 
 
 def models_match(request_model: str, response_model: str) -> bool:
-    """Bidirectional prefix match with dot-vs-hyphen normalization
-    (e.g. `gpt-5.4-mini` ≡ `gpt-5-4-mini`)."""
+    """Bidirectional prefix match with channel-prefix stripping and
+    dot-vs-hyphen normalization (`openai/gpt-6.3-astra` ≡ `gpt-6.3-astra`,
+    `gpt-5.4-mini` ≡ `gpt-5-4-mini`)."""
     if not request_model or not response_model:
         return False
-    a = request_model.replace(".", "-").replace("_", "-")
-    b = response_model.replace(".", "-").replace("_", "-")
+    a = request_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
+    b = response_model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
     return a == b or a.startswith(b) or b.startswith(a)

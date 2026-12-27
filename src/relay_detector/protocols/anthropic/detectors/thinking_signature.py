@@ -46,7 +46,7 @@ SIGNATURE_MIN_LEN = 50
 
 
 def _adaptive_effort_for_model(model: str) -> str:
-    normalized = model.replace(".", "-").replace("_", "-")
+    normalized = model.rsplit("/", 1)[-1].lower().replace(".", "-").replace("_", "-")
     if normalized.startswith(("claude-opus-4-7", "claude-opus-4-8")):
         return "xhigh"
     return "high"
